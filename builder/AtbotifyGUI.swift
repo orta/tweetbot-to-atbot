@@ -4,12 +4,13 @@
 import AppKit
 
 final class Controller: NSObject, NSApplicationDelegate {
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 460),
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 404),
                           styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
     let tweetbotField = NSTextField(string: "/Applications/Tweetbot.app")
     let handleField = NSTextField(string: "")
     let pwField = NSSecureTextField(string: "")
-    let pdsField = NSTextField(string: "")
+    let pwCreate = NSButton(title: "Create password", target: nil, action: nil)
+    static let appPasswordsURL = URL(string: "https://bsky.app/settings/app-passwords")!
     let log = NSTextView()
     let button = NSButton(title: "Create atbot…", target: nil, action: nil)
 
@@ -70,15 +71,27 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
 
         let title = NSTextField(labelWithString: "Turn your Tweetbot into a Bluesky client")
-        title.font = .boldSystemFont(ofSize: 15); title.frame = NSRect(x: 20, y: 420, width: 480, height: 22)
-        let sub = NSTextField(wrappingLabelWithString: "Point this at your installed Tweetbot and sign in with a Bluesky app password (bsky.app → Settings → App Passwords; allow direct messages for DMs). Your copy is transformed in place; nothing is uploaded.")
-        sub.font = .systemFont(ofSize: 11); sub.textColor = .secondaryLabelColor; sub.frame = NSRect(x: 20, y: 370, width: 480, height: 46)
+        title.font = .boldSystemFont(ofSize: 15); title.frame = NSRect(x: 20, y: 364, width: 480, height: 22)
+        let sub = NSTextField(wrappingLabelWithString: "Point this at your installed Tweetbot and sign in with a Bluesky app password. Your copy is transformed on this Mac; nothing is uploaded.")
+        sub.font = .systemFont(ofSize: 11); sub.textColor = .secondaryLabelColor; sub.frame = NSRect(x: 20, y: 314, width: 480, height: 46)
 
         v.addSubview(title); v.addSubview(sub)
-        v.addSubview(label("Tweetbot app", 350)); field(tweetbotField, 326, placeholder: "/Applications/Tweetbot.app"); v.addSubview(tweetbotField)
-        v.addSubview(label("Bluesky handle", 294)); field(handleField, 270, placeholder: "you.bsky.social"); v.addSubview(handleField)
-        v.addSubview(label("App password", 238)); field(pwField, 214, placeholder: "xxxx-xxxx-xxxx-xxxx"); v.addSubview(pwField)
-        v.addSubview(label("PDS (optional)", 182)); field(pdsField, 158, placeholder: "https://bsky.social (auto-detected if blank)"); v.addSubview(pdsField)
+        v.addSubview(label("Tweetbot app", 294)); field(tweetbotField, 270, placeholder: "/Applications/Tweetbot.app"); v.addSubview(tweetbotField)
+        v.addSubview(label("Bluesky handle", 238)); field(handleField, 214, placeholder: "you.bsky.social"); v.addSubview(handleField)
+        // No PDS field: atbot finds the account's PDS from the handle (its DID document).
+        v.addSubview(label("App password", 182)); field(pwField, 158, placeholder: "xxxx-xxxx-xxxx-xxxx"); v.addSubview(pwField)
+        // The button comes first on the row: make one in the browser, then paste it in.
+        pwCreate.bezelStyle = .rounded
+        pwCreate.toolTip = "Opens Bluesky's App Passwords settings in your browser"
+        if let icon = defaultBrowserIcon() { pwCreate.image = icon; pwCreate.imagePosition = .imageLeading; pwCreate.imageHugsTitle = true }
+        pwCreate.sizeToFit()
+        let bw = max(pwCreate.frame.width + 8, 140)
+        pwCreate.frame = NSRect(x: 16, y: 155, width: bw, height: 30)
+        pwCreate.target = self; pwCreate.action = #selector(openAppPasswords); v.addSubview(pwCreate)
+        pwField.frame = NSRect(x: 16 + bw + 8, y: 158, width: 500 - (16 + bw + 8), height: 24)
+        let dmHint = NSTextField(labelWithString: "Tick “Allow access to your direct messages” for your DMs.")
+        dmHint.font = .systemFont(ofSize: 11); dmHint.textColor = .secondaryLabelColor
+        dmHint.frame = NSRect(x: 20, y: 128, width: 330, height: 16); v.addSubview(dmHint)
 
         button.frame = NSRect(x: 360, y: 118, width: 140, height: 32); button.bezelStyle = .rounded
         button.target = self; button.action = #selector(create); v.addSubview(button)
@@ -102,6 +115,19 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc func openAppPasswords() {
+        NSWorkspace.shared.open(Controller.appPasswordsURL)
+    }
+
+    /// The icon of whichever browser opens web links, at button size. (LSCopy… rather than
+    /// NSWorkspace.urlForApplication(toOpen:), which needs macOS 12.)
+    func defaultBrowserIcon() -> NSImage? {
+        guard let app = LSCopyDefaultApplicationURLForURL(Controller.appPasswordsURL as CFURL, .all, nil)?.takeRetainedValue() as URL? else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: app.path)
+        icon.size = NSSize(width: 16, height: 16)
+        return icon
+    }
+
     @objc func create() {
         guard let res = Bundle.main.resourcePath else { return }
         let atbotify = res + "/atbotify"
@@ -120,10 +146,8 @@ final class Controller: NSObject, NSApplicationDelegate {
             guard resp == .OK, let out = save.url else { return }
             self.button.isEnabled = false
             self.append("Building \(out.path)…\n")
-            var args = ["--tweetbot", self.tweetbotField.stringValue, "--out", out.path,
+            let args = ["--tweetbot", self.tweetbotField.stringValue, "--out", out.path,
                         "--dylib", dylib, "--handle", handle, "--app-password", pw]
-            let pds = self.pdsField.stringValue.trimmingCharacters(in: .whitespaces)
-            if !pds.isEmpty { args += ["--pds", pds] }
 
             DispatchQueue.global().async {
                 let p = Process(); p.executableURL = URL(fileURLWithPath: atbotify); p.arguments = args

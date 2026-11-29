@@ -1,8 +1,14 @@
 # Releasing Atbotify
 
-A release is one file: `Atbotify-<version>.zip`, containing `Atbotify.app` signed with a
-Developer ID, notarized by Apple, and stapled, so it opens on any Mac without a Gatekeeper
-warning. Only the builder is signed and notarized. The `atbot.app` it produces is ad-hoc
+A release is two downloads of the same `Atbotify.app`, signed with a Developer ID,
+notarized by Apple and stapled, so it opens on any Mac without a Gatekeeper warning:
+
+- `Atbotify-<version>.dmg`, a disk image that opens to a "drag Atbotify into Applications"
+  window. The image itself is signed, notarized and stapled too. This is the one to point
+  people at.
+- `Atbotify-<version>.zip`, the bare app.
+
+Each comes with a `.sha256`. Only the builder is signed and notarized. The `atbot.app` it produces is ad-hoc
 signed on the user's own Mac and never leaves it.
 
 ## Cutting a release
@@ -13,11 +19,11 @@ git push origin v1.0.0
 ```
 
 The [Release workflow](../.github/workflows/release.yml) builds, signs, notarizes, staples,
-and publishes a GitHub Release with the zip and its `.sha256`. A tag with a hyphen
+and publishes a GitHub Release with the DMG, the zip and their `.sha256` files. A tag with a hyphen
 (`v1.0.0-beta.1`) is published as a prerelease. Notarization usually takes a few minutes.
 
 To exercise the whole pipeline without publishing, run the workflow manually
-(Actions → Release → Run workflow). The zip is attached to the run as an artifact and no
+(Actions → Release → Run workflow). The DMG and zip are attached to the run as artifacts and no
 GitHub Release is created.
 
 ## One-time setup: repository secrets
@@ -59,7 +65,8 @@ xcrun notarytool store-credentials atbot-notary \
   --key AuthKey_XXXXXXXXXX.p8 --key-id XXXXXXXXXX --issuer <issuer-uuid>
 
 NOTARY_PROFILE=atbot-notary node scripts/release.mjs --version 1.0.0
-gh release create v1.0.0 dist/Atbotify-1.0.0.zip dist/Atbotify-1.0.0.zip.sha256 --generate-notes
+gh release create v1.0.0 dist/Atbotify-1.0.0.dmg dist/Atbotify-1.0.0.dmg.sha256 \
+  dist/Atbotify-1.0.0.zip dist/Atbotify-1.0.0.zip.sha256 --generate-notes
 ```
 
 `node scripts/release.mjs --skip-notarize` signs without contacting the notary service,
@@ -78,6 +85,24 @@ identity if the keychain holds more than one Developer ID.
    log, which names the offending file.
 4. Staples the ticket to the app, re-zips (the uploaded zip predates the staple), and
    checks the result with `spctl`.
+5. Wraps the stapled app in the DMG ([`scripts/make-dmg.mjs`](../scripts/make-dmg.mjs)),
+   signs it, notarizes it and staples it.
+
+## The DMG
+
+`make-dmg.mjs` stages the app, an `Applications` link and `builder/dmg-background.tiff`,
+then mounts a read-write image and has Finder lay out the window over AppleScript (Finder
+keeps the layout in the volume's `.DS_Store`, which nothing else writes). If Finder can't
+be scripted (a runner without a session, or no automation permission), it warns and the
+image keeps Finder's default layout, still with the app and the link. Try it locally:
+
+```sh
+bash builder/package.sh && node scripts/make-dmg.mjs dist/Atbotify.app dist/Atbotify-test.dmg
+```
+
+The first run asks for permission to control Finder. The background and the app icon are
+drawn by `builder/make-art.swift`; re-run `swift builder/make-art.swift` after changing it
+and commit the outputs.
 
 ## If notarization fails
 

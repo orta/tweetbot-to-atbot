@@ -1,7 +1,7 @@
 name: Release
 
 # Push a `v*` tag -> build Atbotify.app, sign it with the Developer ID, notarize + staple,
-# and attach the zip to a GitHub Release. Setup + required secrets: docs/RELEASING.md.
+# and attach a drag-to-Applications DMG and a zip to a GitHub Release. Setup + required secrets: docs/RELEASING.md.
 on:
   push:
     tags: ["v*"]
@@ -75,6 +75,8 @@ jobs:
         with:
           name: Atbotify-${{ steps.build.outputs.version }}
           path: |
+            ${{ steps.build.outputs.dmg }}
+            ${{ steps.build.outputs.dmg_sha256_file }}
             ${{ steps.build.outputs.zip }}
             ${{ steps.build.outputs.sha256_file }}
           if-no-files-found: error
@@ -91,6 +93,7 @@ jobs:
           PRERELEASE=""
           case "$TAG" in *-*) PRERELEASE="--prerelease" ;; esac   # v1.0.0-beta.1 -> prerelease
           gh release create "$TAG" \
+            "${{ steps.build.outputs.dmg }}" "${{ steps.build.outputs.dmg_sha256_file }}" \
             "${{ steps.build.outputs.zip }}" "${{ steps.build.outputs.sha256_file }}" \
             --title "Atbotify ${{ steps.build.outputs.version }}" \
             --generate-notes --verify-tag $PRERELEASE

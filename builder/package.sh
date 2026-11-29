@@ -34,7 +34,9 @@ swiftc -O -target x86_64-apple-macos11 -o "$DIST/gui.x86"   "$ROOT/builder/Atbot
 lipo -create "$DIST/gui.arm64" "$DIST/gui.x86" -output "$APP/Contents/MacOS/Atbotify"
 rm -f "$DIST/gui.arm64" "$DIST/gui.x86"
 
-echo "==> 4. Info.plist"
+echo "==> 4. icon + Info.plist"
+# builder/Atbotify.icns is drawn by builder/make-art.swift (committed; re-run it after editing the art)
+cp "$ROOT/builder/Atbotify.icns" "$APP/Contents/Resources/Atbotify.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -44,6 +46,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>io.orta.atbotify</string>
   <key>CFBundleExecutable</key><string>Atbotify</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>Atbotify</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>

@@ -39,3 +39,11 @@ jobs:
           done
           codesign --verify --deep --strict "$APP"
           plutil -lint "$APP/Contents/Info.plist"
+          [ -f "$APP/Contents/Resources/Atbotify.icns" ] || { echo "::error::Atbotify.icns missing"; exit 1; }
+
+      # The Finder layout step is best-effort on a runner; the image must still build.
+      - name: Build the DMG
+        run: |
+          set -euo pipefail
+          node scripts/make-dmg.mjs dist/Atbotify.app dist/Atbotify-ci.dmg
+          hdiutil verify dist/Atbotify-ci.dmg

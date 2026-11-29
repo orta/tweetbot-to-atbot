@@ -36,6 +36,15 @@ $PB -c "Set :CFBundleIdentifier $NEW_ID" "$PLIST"
 $PB -c "Add :CFBundleURLTypes:0:CFBundleURLName string $NEW_ID" "$PLIST" 2>/dev/null || true
 $PB -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string $NEW_SCHEME" "$PLIST" 2>/dev/null || true
 
+echo "==> Bluesky-blue icon (recoloured from this copy's own icon by the atbotify engine)"
+# Same code the shipping builder runs (builder/atbotify.swift --recolor-icon), compiled
+# once and reused until the source changes.
+ENGINE="$ROOT/build/atbotify-engine"
+if [ ! -x "$ENGINE" ] || [ "$ROOT/builder/atbotify.swift" -nt "$ENGINE" ]; then
+  swiftc -O -o "$ENGINE" "$ROOT/builder/atbotify.swift"
+fi
+"$ENGINE" --recolor-icon "$APP"
+
 echo "==> 0. neutralize MAS receipt check + watchdog timers (on pristine binary)"
 node "$ROOT/scripts/patch-receipt.mjs" "$BIN"
 

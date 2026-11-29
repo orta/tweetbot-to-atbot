@@ -13,8 +13,11 @@
 //   atbotify --tweetbot /Applications/Tweetbot.app --out ~/Applications/atbot.app \
 //            --dylib ./libtweetbot-atproto.dylib \
 //            --handle you.bsky.social --app-password xxxx-xxxx-xxxx-xxxx [--pds https://bsky.social]
+//   atbotify --recolor-icon <atbot.app>   (only the icon step; build-and-inject.sh uses it)
+//
+// Without --pds, atbot finds the account's PDS from the handle (DID document) at login.
 
-import Foundation
+import AppKit
 
 // ---- CLI ---------------------------------------------------------------------
 func arg(_ name: String) -> String? {
@@ -26,6 +29,7 @@ func die(_ msg: String) -> Never { FileHandle.standardError.write("✗ \(msg)\n"
 func step(_ msg: String) { print("→ \(msg)") }
 
 let fm = FileManager.default
+if let app = arg("recolor-icon") { recolorAppIcon((app as NSString).expandingTildeInPath); exit(0) }
 let tweetbot = arg("tweetbot") ?? "/Applications/Tweetbot.app"
 guard let outPath = arg("out") else { die("--out <path to atbot.app> required") }
 guard let dylibSrc = arg("dylib") else { die("--dylib <path to libtweetbot-atproto.dylib> required") }
@@ -156,6 +160,82 @@ func editInfoPlist(_ path: String) {
     try! data.write(to: URL(fileURLWithPath: path))
 }
 
+// ---- icon: Tweetbot's artwork, on Bluesky blue -------------------------------
+// atbot keeps Tweetbot's own icon, read from this copy, with its background moved from
+// Tweetbot's pale sky blue toward Bluesky's blue. It's done here, on the user's Mac, like
+// the rest of the transform, so Tapbots' artwork is never shipped. Only the background
+// changes: pixels whose hue is blue and that are saturated enough, with the weight fading
+// in at the edges so the eyes, the beak and their anti-aliasing keep their colours.
+// Tweetbot's full-size icon lives in Assets.car (CFBundleIconName); AppIcon.icns only has
+// 16 and 128 px. So this writes a complete AppIcon.icns and drops CFBundleIconName, which
+// makes macOS use the icns.
+func smoothstep(_ a: Double, _ b: Double, _ x: Double) -> Double {
+    let t = min(1, max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t)
+}
+func hsvToRgb(_ h: Double, _ s: Double, _ v: Double) -> (Double, Double, Double) {
+    let c = v * s, hp = (h.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360) / 60
+    let x = c * (1 - abs(hp.truncatingRemainder(dividingBy: 2) - 1)), m = v - c
+    let (r, g, b): (Double, Double, Double) =
+        hp < 1 ? (c, x, 0) : hp < 2 ? (x, c, 0) : hp < 3 ? (0, c, x) : hp < 4 ? (0, x, c) : hp < 5 ? (x, 0, c) : (c, 0, x)
+    return (r + m, g + m, b + m)
+}
+/// Tweetbot's gradient runs from (163, 224, 255) at the top to (58, 134, 255): hue 200°→217°,
+/// saturation 36%→77%. Pull the hue toward Bluesky's 211°, push saturation up and take a
+/// little brightness off the deeper end: roughly #3093FC → #1063EC, around Bluesky's #1185FE.
+func blueShift(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
+    let mx = max(r, g, b), mn = min(r, g, b), d = mx - mn
+    guard mx > 0, d > 0 else { return (r, g, b) }
+    let s = d / mx
+    var h = mx == r ? 60 * ((g - b) / d) : mx == g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4)
+    if h < 0 { h += 360 }
+    let w = smoothstep(178, 195, h) * (1 - smoothstep(232, 250, h)) * smoothstep(0.10, 0.22, s)
+    guard w > 0 else { return (r, g, b) }
+    let deep = min(1, max(0, (s - 0.35) / 0.45))
+    let (r2, g2, b2) = hsvToRgb(211 + (h - 208) * 0.35, 1 - (1 - s) * 0.3, mx * (0.99 - 0.07 * deep))
+    return (r + (r2 - r) * w, g + (g2 - g) * w, b + (b2 - b) * w)
+}
+func recolorAppIcon(_ app: String) {
+    let plistPath = "\(app)/Contents/Info.plist"
+    guard let bundle = Bundle(path: app), let icon = bundle.image(forResource: "AppIcon") else {
+        step("no AppIcon in \(app); leaving the icon alone"); return
+    }
+    let set = NSTemporaryDirectory() + "atbot-\(getpid()).iconset"
+    try? fm.removeItem(atPath: set)
+    try! fm.createDirectory(atPath: set, withIntermediateDirectories: true)
+    let sizes: [(String, Int)] = [("16x16", 16), ("16x16@2x", 32), ("32x32", 32), ("32x32@2x", 64), ("128x128", 128),
+                                  ("128x128@2x", 256), ("256x256", 256), ("256x256@2x", 512), ("512x512", 512), ("512x512@2x", 1024)]
+    for (name, px) in sizes {
+        guard let ctx = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: px * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { die("no bitmap context") }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        icon.draw(in: NSRect(x: 0, y: 0, width: px, height: px), from: .zero, operation: .copy, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        let p = ctx.data!.bindMemory(to: UInt8.self, capacity: px * px * 4)
+        for i in stride(from: 0, to: px * px * 4, by: 4) {
+            let a = Double(p[i + 3]) / 255
+            if a == 0 { continue }
+            let (r, g, b) = blueShift(Double(p[i]) / 255 / a, Double(p[i + 1]) / 255 / a, Double(p[i + 2]) / 255 / a)
+            p[i] = UInt8(max(0, min(255, (r * a * 255).rounded())))
+            p[i + 1] = UInt8(max(0, min(255, (g * a * 255).rounded())))
+            p[i + 2] = UInt8(max(0, min(255, (b * a * 255).rounded())))
+        }
+        let url = URL(fileURLWithPath: "\(set)/icon_\(name).png") as CFURL
+        guard let img = ctx.makeImage(), let dest = CGImageDestinationCreateWithURL(url, "public.png" as CFString, 1, nil) else { die("couldn't render the icon") }
+        CGImageDestinationAddImage(dest, img, nil)
+        if !CGImageDestinationFinalize(dest) { die("couldn't write the icon") }
+    }
+    if run("/usr/bin/iconutil", ["-c", "icns", "-o", "\(app)/Contents/Resources/AppIcon.icns", set]) != 0 { die("iconutil failed") }
+    try? fm.removeItem(atPath: set)
+    if let plist = NSMutableDictionary(contentsOfFile: plistPath) {
+        plist.removeObject(forKey: "CFBundleIconName")
+        plist["CFBundleIconFile"] = "AppIcon"
+        plist.write(toFile: plistPath, atomically: true)
+    }
+    step("gave atbot a Bluesky-blue icon")
+}
+
 // ---- pipeline ----------------------------------------------------------------
 let out = (outPath as NSString).expandingTildeInPath
 let C = "\(out)/Contents"
@@ -168,6 +248,7 @@ if run("/usr/bin/ditto", [tweetbot, out]) != 0 { die("ditto failed") }
 step("re-identify as '\(NEW_NAME)' (\(NEW_ID)) + '\(NEW_SCHEME)://' scheme")
 try! fm.moveItem(atPath: "\(C)/MacOS/Tweetbot", toPath: "\(C)/MacOS/\(NEW_NAME)")
 editInfoPlist("\(C)/Info.plist")
+recolorAppIcon(out)
 
 step("neutralize MAS receipt check + watchdog timers")
 patchReceipt(URL(fileURLWithPath: "\(C)/MacOS/\(NEW_NAME)"))

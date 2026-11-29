@@ -53,7 +53,8 @@ open build/atbot.app
 ```
 
 `build-and-inject.sh` does: `ditto` Tweetbot → rename to **atbot** (CFBundleName/executable
-`atbot`, id `io.orta.atbot`, own `atbot://` URL scheme) → `patch-receipt.mjs` → compile the
+`atbot`, id `io.orta.atbot`, own `atbot://` URL scheme) → Bluesky-blue icon (the engine's
+`--recolor-icon`, compiled once to `build/atbotify-engine`) → `patch-receipt.mjs` → compile the
 universal dylib (`redirect.m` + `bridge.m` + `notifications.m`) → inject `LC_LOAD_DYLIB` **into
 PTHCommon.framework in place** (`inject-framework.mjs`; no LIEF/Python — see the padding note
 below) → if `./atproto.json` exists, copy it into `Resources/` → re-sign ad-hoc inside-out
@@ -443,11 +444,16 @@ real click.
   injection into PTHCommon (the live one; no LIEF/Python). `modded.entitlements.plist` —
   trimmed entitlements. Legacy/reference only: `insert_dylib_lief.py` (+ `.venv`),
   `insert-dylib.mjs`, `original.entitlements.plist`.
-- `builder/atbotify.swift` — native Swift engine (ports receipt-patch + injection, bundles
-  the dylib; end users need only macOS). `builder/AtbotifyGUI.swift` — AppKit front-end.
-  `builder/package.sh` — assembles `dist/Atbotify.app`.
+- `builder/atbotify.swift` — native Swift engine (ports receipt-patch + injection, recolours
+  the icon, bundles the dylib; end users need only macOS). `builder/AtbotifyGUI.swift` —
+  AppKit front-end (no PDS field: the bridge resolves it; "Create password", with the default
+  browser's icon, opens bsky.app's App Passwords). `builder/package.sh` — assembles `dist/Atbotify.app`. `builder/make-art.swift`
+  draws `Atbotify.icns` and `dmg-background.tiff` (outputs committed; re-run with
+  `swift builder/make-art.swift` after editing).
 - `scripts/release.mjs` — Developer ID-sign + notarize + staple `Atbotify.app` →
-  `dist/Atbotify-<version>.zip`. `.github/workflows/release.yml` runs it on a `v*` tag and
+  `dist/Atbotify-<version>.zip`, then wrap it in a signed + notarized + stapled
+  `Atbotify-<version>.dmg` (`scripts/make-dmg.mjs`: drag-to-Applications window, laid out by
+  Finder over AppleScript, best-effort). `.github/workflows/release.yml` runs it on a `v*` tag and
   publishes the GitHub Release; `ci.yml` compiles the builder on push/PR.
   `scripts/set-github-secrets.mjs` uploads the five `APPLE_*` repo secrets. Details:
   `docs/RELEASING.md`.
@@ -485,7 +491,15 @@ real click.
   end users need only macOS (`ditto` + `codesign` ship with the OS). Locally-built apps carry
   no quarantine flag, so the ad-hoc `atbot.app` launches. `Atbotify.app` itself is Developer
   ID-signed + notarized by `scripts/release.mjs` (any new Mach-O in the bundle must be added to
-  its signing step or notarization rejects the build).
+  its signing step or notarization rejects the build). Releases ship a drag-to-Applications
+  DMG next to the zip, and the converter has its own icon.
+- **atbot's icon**: Tweetbot's own artwork with its background recoloured toward Bluesky's
+  blue, done by the engine on the user's Mac from their copy (the repo never ships Tapbots'
+  art). Tweetbot's full-size icon is in `Assets.car` (`CFBundleIconName`); `AppIcon.icns` has
+  only 16 and 128 px. So `recolorAppIcon` renders every size from the asset, shifts pixels that
+  are blue and saturated enough (hue toward 211°, saturation up; the eyes, beak and
+  anti-aliasing keep their colours), writes a full `AppIcon.icns` and drops
+  `CFBundleIconName`. Finder and the Dock cache icons: `lsregister -f` the app to refresh.
 
 ## Still TODO
 

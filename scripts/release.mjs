@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // release.mjs — build, Developer ID-sign, notarize and staple the Atbotify builder app.
 //
-//   node scripts/release.mjs                    # full release build -> dist/Atbotify-<version>.zip
+//   node scripts/release.mjs                    # full release build -> dist/Atbotify-<version>.{dmg,zip}
 //   node scripts/release.mjs --skip-notarize    # sign only (checks the signing setup, no Apple round-trip)
 //   node scripts/release.mjs --version 1.2.0    # override the version (default: git tag, else 0.0.0-dev)
 //
@@ -24,6 +24,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFil
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { makeDmg } from "./make-dmg.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DIST = join(ROOT, "dist");
@@ -107,19 +108,19 @@ run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", APP]);
 
 // ---- 3. notarize + staple -----------------------------------------------------------
 const zip = join(DIST, `Atbotify-${version}.zip`);
+const dmg = join(DIST, `Atbotify-${version}.dmg`);
 const makeZip = () => {
   rmSync(zip, { force: true });
   run("ditto", ["-c", "-k", "--keepParent", APP, zip]);
 };
 makeZip();
 
-if (skipNotarize) {
-  console.log("\n(skipping notarization — this build will be blocked by Gatekeeper on other Macs)");
-} else {
-  step("notarize (uploads to Apple and waits; usually a few minutes)");
+/** Submit a zip or dmg to Apple's notary service and wait for the verdict. */
+function notarize(file) {
+  step(`notarize ${file.split("/").pop()} (uploads to Apple and waits; usually a few minutes)`);
   const work = mkdtempSync(join(tmpdir(), "atbotify-notary-"));
   const resultPath = join(work, "submit.json");
-  const r = spawnSync("xcrun", ["notarytool", "submit", zip, ...notaryAuth, "--wait", "--output-format", "json"], {
+  const r = spawnSync("xcrun", ["notarytool", "submit", file, ...notaryAuth, "--wait", "--output-format", "json"], {
     cwd: ROOT,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "inherit"],
@@ -138,7 +139,12 @@ if (skipNotarize) {
     die(`notarization failed: ${result.status ?? result.message ?? "unknown"}`);
   }
   rmSync(work, { recursive: true, force: true });
+}
 
+if (skipNotarize) {
+  console.log("\n(skipping notarization — this build will be blocked by Gatekeeper on other Macs)");
+} else {
+  notarize(zip);
   step("staple the ticket + re-zip");
   run("xcrun", ["stapler", "staple", APP]);
   run("xcrun", ["stapler", "validate", APP]);
@@ -146,12 +152,31 @@ if (skipNotarize) {
   run("spctl", ["--assess", "--type", "execute", "--verbose=2", APP]);
 }
 
-// ---- 4. report ------------------------------------------------------------------------
-const sha256 = createHash("sha256").update(readFileSync(zip)).digest("hex");
-writeFileSync(`${zip}.sha256`, `${sha256}  Atbotify-${version}.zip\n`);
-console.log(`\n✓ ${zip}\n  sha256 ${sha256}${skipNotarize ? "\n  (signed, NOT notarized)" : "\n  (signed, notarized, stapled)"}`);
+// ---- 4. disk image ---------------------------------------------------------------------
+// The DMG wraps the (stapled) app in a drag-to-Applications window. It gets its own
+// signature and notarization, so opening it never shows a Gatekeeper prompt, even offline.
+step("disk image (drag to Applications)");
+makeDmg(APP, dmg, { volname: "Atbotify" });
+run("codesign", ["--force", "--timestamp", "--sign", identity, dmg]);
+if (!skipNotarize) {
+  notarize(dmg);
+  run("xcrun", ["stapler", "staple", dmg]);
+  run("xcrun", ["stapler", "validate", dmg]);
+  const ok = spawnSync("spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "--verbose=2", dmg], { stdio: "inherit" });
+  if (ok.status !== 0) console.log("    (warning: spctl did not accept the disk image)");
+}
 
-// Hand the artifact to the calling GitHub Actions job.
+// ---- 5. report ------------------------------------------------------------------------
+const checksum = (file) => {
+  const sha = createHash("sha256").update(readFileSync(file)).digest("hex");
+  writeFileSync(`${file}.sha256`, `${sha}  ${file.split("/").pop()}\n`);
+  return sha;
+};
+const zipSha = checksum(zip), dmgSha = checksum(dmg);
+console.log(`\n✓ ${dmg}\n  sha256 ${dmgSha}\n✓ ${zip}\n  sha256 ${zipSha}${skipNotarize ? "\n  (signed, NOT notarized)" : "\n  (signed, notarized, stapled)"}`);
+
+// Hand the artifacts to the calling GitHub Actions job.
 if (process.env.GITHUB_OUTPUT) {
-  appendFileSync(process.env.GITHUB_OUTPUT, `zip=${zip}\nsha256_file=${zip}.sha256\nversion=${version}\n`);
+  appendFileSync(process.env.GITHUB_OUTPUT,
+    `zip=${zip}\nsha256_file=${zip}.sha256\ndmg=${dmg}\ndmg_sha256_file=${dmg}.sha256\nversion=${version}\n`);
 }
