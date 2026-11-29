@@ -1,0 +1,706 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>atbot: Bluesky in Tweetbot</title>
+<meta name="description" content="atbot turns your copy of Tweetbot 3 for Mac into a Bluesky client: your timeline, feeds, notifications and DMs in the calm, chronological Mac app you already know.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="atbot: Bluesky in Tweetbot">
+<meta property="og:description" content="Turn your copy of Tweetbot 3 for Mac into a Bluesky client. Free, unofficial, macOS 11 or later.">
+<meta property="og:url" content="https://orta.io/tweetbot-to-atbot/">
+<meta property="og:image" content="https://orta.io/tweetbot-to-atbot/timeline.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#151d28" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='32' fill='%231083fe'/%3E%3Ctext x='32' y='44' font-family='Helvetica,Arial,sans-serif' font-size='38' font-weight='700' fill='white' text-anchor='middle'%3E@%3C/text%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #ffffff;
+    --bg-soft: #f1f3f5;
+    --bg-hover: #f7f9fb;
+    --border: #dfe5eb;
+    --text: #0b0f14;
+    --text-2: #42576c;
+    --text-3: #6f869f;
+    --blue: #1083fe;
+    --blue-hover: #0a6fdd;
+    --blue-soft: #e8f2ff;
+    --on-blue: #ffffff;
+    --heart: #ec4899;
+    --line: #d4dbe2;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151d28;
+      --bg-soft: #1e2936;
+      --bg-hover: #1a2430;
+      --border: #2c3a4b;
+      --text: #f1f3f5;
+      --text-2: #aebbc9;
+      --text-3: #8798ab;
+      --blue: #208bfe;
+      --blue-hover: #4aa1ff;
+      --blue-soft: #13283f;
+      --on-blue: #ffffff;
+      --line: #34465a;
+      color-scheme: dark;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-padding-top: 120px; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.4 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-feature-settings: "cv05" 1;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  svg { display: block; flex: none; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+  /* ---- three columns ---------------------------------------------------- */
+  .shell {
+    display: grid;
+    grid-template-columns: 250px 600px 300px;
+    justify-content: center;
+    column-gap: 0;
+    min-height: 100vh;
+  }
+  .left, .right {
+    position: sticky; top: 0;
+    height: 100vh;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .left { padding: 20px 12px 20px 16px; display: flex; flex-direction: column; align-items: flex-start; }
+  .right { padding: 20px 24px 20px 28px; }
+  main {
+    border-left: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    min-width: 0;
+    padding-bottom: 120px;
+  }
+
+  /* ---- marks & avatars -------------------------------------------------- */
+  .mark {
+    display: grid; place-items: center;
+    border-radius: 50%;
+    background: var(--blue);
+    color: #fff;
+    font-weight: 800;
+    letter-spacing: -0.04em;
+    flex: none;
+    user-select: none;
+  }
+  .mark span { transform: translateY(-0.06em); }
+  .avatar { width: 42px; height: 42px; font-size: 25px; }
+  .avatar-sm { width: 16px; height: 16px; font-size: 10px; }
+  .avatar-orta { background: linear-gradient(135deg, #f6a609, #f0503f); }
+  .avatar-you { background: var(--bg-soft); color: var(--text-3); }
+  .avatar-you svg { width: 60%; height: 60%; }
+
+  /* ---- left nav --------------------------------------------------------- */
+  .left .me { margin: 0 0 18px 8px; }
+  .left .me .mark { width: 48px; height: 48px; font-size: 29px; box-shadow: 0 0 0 3px var(--bg), 0 0 0 5px #f6a609; }
+  .nav { display: flex; flex-direction: column; gap: 2px; width: 100%; }
+  .nav a {
+    display: flex; align-items: center; gap: 14px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    color: var(--text);
+    font-size: 18px;
+    font-weight: 400;
+    white-space: nowrap;
+  }
+  .nav a:hover { background: var(--bg-hover); text-decoration: none; }
+  .nav a[aria-current="page"] { font-weight: 700; }
+  .nav svg { width: 24px; height: 24px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: var(--blue); color: var(--on-blue);
+    border-radius: 999px;
+    padding: 11px 20px;
+    font-weight: 600; font-size: 15px;
+  }
+  .pill:hover { background: var(--blue-hover); text-decoration: none; }
+  .pill svg { width: 17px; height: 17px; }
+  .left .pill { margin: 18px 0 0 10px; }
+  .left .version { margin: 10px 0 0 14px; color: var(--text-3); font-size: 13px; }
+
+  /* ---- center header: logo + tabs --------------------------------------- */
+  .top {
+    position: sticky; top: 0; z-index: 5;
+    background: color-mix(in srgb, var(--bg) 92%, transparent);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  .top .logo { display: flex; justify-content: center; align-items: center; gap: 8px; padding: 14px 0 4px; color: var(--text); font-weight: 800; font-size: 20px; letter-spacing: -0.02em; }
+  .top .logo .mark { width: 30px; height: 30px; font-size: 18px; }
+  .tabs { display: flex; overflow-x: auto; scrollbar-width: none; padding: 0 6px; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabs a {
+    flex: none;
+    padding: 12px 13px 0;
+    color: var(--text-2);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .tabs a span { display: block; padding-bottom: 10px; border-bottom: 3px solid transparent; border-radius: 2px; }
+  .tabs a:hover { text-decoration: none; color: var(--text); }
+  .tabs a[aria-current="page"] { color: var(--text); }
+  .tabs a[aria-current="page"] span { border-bottom-color: var(--blue); }
+
+  /* ---- composer-style call to action ------------------------------------ */
+  .composer {
+    display: flex; align-items: center; gap: 12px;
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-hover);
+  }
+  .composer p { margin: 0; flex: 1; color: var(--text-3); font-size: 16px; }
+  .composer .pill { padding: 8px 14px; font-size: 14px; }
+
+  /* ---- posts ------------------------------------------------------------ */
+  .post {
+    display: flex; gap: 10px;
+    padding: 12px 16px 4px;
+    border-bottom: 1px solid var(--border);
+  }
+  .post[hidden] { display: none; }
+  .post.continues { border-bottom: 0; }
+  .post .gutter { display: flex; flex-direction: column; align-items: center; }
+  .post.continues .gutter::after {
+    content: ""; flex: 1; width: 2px; margin-top: 4px;
+    background: var(--line); border-radius: 1px;
+  }
+  .post .body { flex: 1; min-width: 0; padding-bottom: 6px; }
+  .pinned { display: flex; align-items: center; gap: 6px; color: var(--text-3); font-size: 13px; font-weight: 600; margin: 0 0 2px; }
+  .pinned svg { width: 13px; height: 13px; }
+  .meta { display: flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
+  .meta b { font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
+  .meta .handle { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; }
+  .to { color: var(--text-3); margin: 1px 0 2px; }
+  .text p { margin: 2px 0 10px; }
+  .text p:last-child { margin-bottom: 6px; }
+  .text ol, .text ul { margin: 4px 0 10px; padding-left: 22px; }
+  .text li { margin: 3px 0; }
+  .text code { font: 13.5px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg-soft); padding: 1px 5px; border-radius: 5px; }
+  .count { display: inline-block; vertical-align: 1px; margin-left: 4px; padding: 1px 6px; border-radius: 6px; background: var(--bg-soft); color: var(--text-2); font-size: 11px; font-weight: 600; }
+
+  /* Window screenshots carry a transparent drop shadow: crop each to its window
+     (measured in the PNG) so it fills the post like a Bluesky image embed. */
+  .shot { position: relative; margin: 8px 0 6px; overflow: hidden; border-radius: 9px; box-shadow: 0 0 0 1px var(--border); }
+  .shot img { position: absolute; height: auto; max-width: none; }
+  .shot.win { aspect-ratio: 561 / 628; }  /* timeline.png, notifications.png: window at x 56-616, y 38-665 of 673x740 */
+  .shot.win img { width: 119.964%; left: -9.982%; top: -6.051%; }
+  .shot.ab { aspect-ratio: 520 / 432; }   /* atbotify.png: window at x 56-575, y 38-469 of 632x544 */
+  .shot.ab img { width: 121.538%; left: -10.769%; top: -8.796%; }
+
+  .card {
+    display: block;
+    margin: 8px 0 6px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    color: var(--text);
+  }
+  .card:hover { text-decoration: none; background: var(--bg-hover); }
+  .card .inner { padding: 10px 12px; }
+  .card .title { font-weight: 600; }
+  .card .desc { color: var(--text-2); font-size: 14px; margin-top: 2px; }
+  .card .domain { display: flex; align-items: center; gap: 5px; border-top: 1px solid var(--border); padding: 8px 12px; color: var(--text-3); font-size: 13px; }
+  .card .domain svg { width: 13px; height: 13px; }
+
+  .quote {
+    display: block;
+    margin: 8px 0 6px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    color: var(--text);
+  }
+  .quote:hover { text-decoration: none; background: var(--bg-hover); }
+  .quote .meta { gap: 6px; align-items: center; margin-bottom: 3px; }
+  .quote p { margin: 0; }
+
+  .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 10px; font-size: 13.5px; }
+  .flow span { padding: 5px 10px; border-radius: 999px; background: var(--bg-soft); color: var(--text-2); font-weight: 600; }
+  .flow span.us { background: var(--blue-soft); color: var(--blue); }
+  .flow i { font-style: normal; color: var(--text-3); }
+  .flow s { color: var(--text-3); text-decoration-thickness: 1.5px; }
+
+  .actions { display: flex; align-items: center; justify-content: space-between; max-width: 460px; margin: 2px 0 0 -6px; }
+  .actions a { display: flex; align-items: center; gap: 6px; padding: 6px; border-radius: 999px; color: var(--text-3); font-size: 13px; }
+  .actions a:hover { text-decoration: none; background: var(--bg-hover); color: var(--text-2); }
+  .actions a.like:hover { color: var(--heart); }
+  .actions svg { width: 18px; height: 18px; }
+
+  .empty { display: none; padding: 40px 16px; text-align: center; color: var(--text-3); }
+  .empty.on { display: block; }
+
+  /* ---- right column ----------------------------------------------------- */
+  .search {
+    display: flex; align-items: center; gap: 8px;
+    background: var(--bg-soft);
+    border-radius: 10px;
+    padding: 0 12px;
+    border: 1px solid transparent;
+  }
+  .search:focus-within { border-color: var(--blue); background: var(--bg); }
+  .search svg { width: 18px; height: 18px; color: var(--text-3); }
+  .search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: 15px; padding: 11px 0; }
+  .search input::placeholder { color: var(--text-3); }
+  .feeds { list-style: none; margin: 18px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+  .feeds a { display: flex; align-items: center; gap: 10px; padding: 5px 6px; border-radius: 8px; color: var(--text); }
+  .feeds a:hover { text-decoration: none; background: var(--bg-hover); }
+  .feeds a[aria-current="page"] { background: var(--blue-soft); font-weight: 600; }
+  .feeds .ico { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; color: #fff; }
+  .feeds .ico svg { width: 14px; height: 14px; }
+  .feeds .more .ico { background: var(--bg-soft); color: var(--text-2); }
+  .box { margin-top: 24px; border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .box h2 { display: flex; align-items: center; gap: 7px; margin: 0 0 8px; font-size: 15px; font-weight: 700; }
+  .box h2 svg { width: 16px; height: 16px; }
+  .box ol { margin: 0; padding-left: 20px; color: var(--text-3); font-size: 13.5px; }
+  .box li { margin: 6px 0; padding-left: 2px; }
+  .box li span { color: var(--blue); }
+  .foot { margin: 18px 2px 0; color: var(--text-3); font-size: 13px; line-height: 1.6; }
+  .foot a { color: var(--blue); }
+  .foot p { margin: 8px 0 0; }
+
+  /* ---- mobile bar -------------------------------------------------------- */
+  .bar { display: none; }
+
+  @media (max-width: 1180px) {
+    .shell { grid-template-columns: 84px minmax(0, 600px); }
+    .right { display: none; }
+    .left { align-items: center; padding: 20px 10px; }
+    .left .me { margin: 0 0 18px; }
+    .nav a { justify-content: center; padding: 12px; }
+    .nav a span, .left .version { display: none; }
+    .left .pill { margin: 18px 0 0; padding: 12px; }
+    .left .pill span { display: none; }
+  }
+  @media (max-width: 700px) {
+    .shell { display: block; }
+    .left { display: none; }
+    main { border: 0; padding-bottom: 90px; }
+    .top .logo { padding-top: 12px; }
+    .composer { flex-wrap: wrap; row-gap: 10px; }
+    .composer p { flex: 1 1 200px; font-size: 15px; }
+    .composer .pill { margin-left: 54px; }
+    .bar {
+      display: flex; justify-content: space-around;
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
+      background: var(--bg);
+      border-top: 1px solid var(--border);
+      padding: 8px 0 calc(8px + env(safe-area-inset-bottom));
+    }
+    .bar a { padding: 6px 14px; color: var(--text-2); }
+    .bar a[aria-current="page"] { color: var(--text); }
+    .bar svg { width: 26px; height: 26px; }
+    .fab {
+      position: fixed; right: 16px; bottom: calc(76px + env(safe-area-inset-bottom)); z-index: 11;
+      width: 56px; height: 56px; border-radius: 50%;
+      display: grid; place-items: center;
+      background: var(--blue); color: #fff;
+      box-shadow: 0 6px 18px rgba(16, 131, 254, 0.35);
+    }
+    .fab svg { width: 24px; height: 24px; }
+  }
+  @media (min-width: 701px) { .fab { display: none; } }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-home" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M3.5 10.2 12 3.5l8.5 6.7V20a.8.8 0 0 1-.8.8H15v-6.3H9v6.3H4.3a.8.8 0 0 1-.8-.8z"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M11 3.5 12.9 9l5.6 2-5.6 2L11 18.5 9.1 13l-5.6-2 5.6-2zM18.5 3v4M16.5 5h4"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M12 3.5 3 8.2l9 4.7 9-4.7zM3 12.5l9 4.7 9-4.7M3 16.6l9 4.7 9-4.7"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.4a2.5 2.5 0 0 1 4.8 1c0 1.7-2.4 2.2-2.4 3.6"/></g><circle cx="12" cy="17" r="1.2" fill="currentColor"/></symbol>
+  <symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></g></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><path fill="currentColor" d="M15.2 2.6a1 1 0 0 1 1.4 0l4.8 4.8a1 1 0 0 1 0 1.4l-1.3 1.3a1 1 0 0 1-1 .25l-3 3 .4 3.3a1 1 0 0 1-.28.83l-1 1a1 1 0 0 1-1.42 0l-3.3-3.3-4.8 4.8a1 1 0 1 1-1.4-1.4l4.8-4.8-3.3-3.3a1 1 0 0 1 0-1.42l1-1a1 1 0 0 1 .83-.28l3.3.4 3-3a1 1 0 0 1 .25-1z"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3z"/></g></symbol>
+  <symbol id="i-reply" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M20 11.5c0 4-3.6 7-8 7a9 9 0 0 1-2.9-.47L4.5 19.5l1.2-3.6A6.7 6.7 0 0 1 4 11.5c0-4 3.6-7 8-7s8 3 8 7z"/></symbol>
+  <symbol id="i-repost" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M17 3.5 20 6.5l-3 3M4 11.5v-1a4 4 0 0 1 4-4h12M7 20.5l-3-3 3-3M20 12.5v1a4 4 0 0 1-4 4H4"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.2 4.3 4.3 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z"/></symbol>
+  <symbol id="i-dots" viewBox="0 0 24 24"><g fill="currentColor"><circle cx="5.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18.5" cy="12" r="1.6"/></g></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.5 4.5 4.5 10.5-10.5"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><path fill="currentColor" d="M12 12.5a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zm0 2c-4.4 0-8 2.4-8 5.3 0 .4.3.7.7.7h14.6c.4 0 .7-.3.7-.7 0-2.9-3.6-5.3-8-5.3z"/></symbol>
+</svg>
+
+<div class="shell">
+
+  <!-- Left: account + navigation -->
+  <header class="left">
+    <a class="me" href="#home" aria-label="atbot home"><div class="mark"><span>@</span></div></a>
+    <nav class="nav" aria-label="Sections">
+      <a href="#home" data-tab="home"><svg><use href="#i-home"/></svg><span>Home</span></a>
+      <a href="#works" data-tab="works"><svg><use href="#i-spark"/></svg><span>What works</span></a>
+      <a href="#install" data-tab="install"><svg><use href="#i-down"/></svg><span>Install</span></a>
+      <a href="#hood" data-tab="hood"><svg><use href="#i-layers"/></svg><span>Under the hood</span></a>
+      <a href="#faq" data-tab="faq"><svg><use href="#i-help"/></svg><span>FAQ</span></a>
+      <a href="https://github.com/orta/tweetbot-to-atbot"><svg><use href="#i-github"/></svg><span>GitHub</span></a>
+    </nav>
+    <a class="pill" href="https://github.com/orta/tweetbot-to-atbot/releases/latest"><svg><use href="#i-down"/></svg><span>Download</span></a>
+    <div class="version">Atbotify for macOS 11+</div>
+  </header>
+
+  <!-- Center: the feed -->
+  <main>
+    <div class="top">
+      <a class="logo" href="#home"><div class="mark"><span>@</span></div>atbot</a>
+      <nav class="tabs" aria-label="Feeds">
+        <a href="#home" data-tab="home"><span>Home</span></a>
+        <a href="#works" data-tab="works"><span>What works</span></a>
+        <a href="#install" data-tab="install"><span>Install</span></a>
+        <a href="#hood" data-tab="hood"><span>Under the hood</span></a>
+        <a href="#faq" data-tab="faq"><span>FAQ</span></a>
+      </nav>
+    </div>
+
+    <div class="composer">
+      <div class="mark avatar avatar-you" aria-hidden="true"><svg><use href="#i-user"/></svg></div>
+      <p>Got Tweetbot 3 in your App Store purchases? Turn it into a Bluesky client.</p>
+      <a class="pill" href="https://github.com/orta/tweetbot-to-atbot/releases/latest"><svg><use href="#i-down"/></svg>Get Atbotify</a>
+    </div>
+
+    <h1 class="sr-only">atbot: Bluesky in Tweetbot for Mac</h1>
+
+    <div id="feed">
+
+      <!-- Home -->
+      <article class="post" data-feed="home">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="pinned"><svg><use href="#i-pin"/></svg>Pinned</div>
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot · v0.3.0</span></div>
+          <div class="text">
+            <p>Tweetbot for Mac stopped working the day Twitter shut off its API. atbot points your copy at Bluesky instead.</p>
+            <p>Your timeline, your feeds, mentions, notifications and DMs, all in the Tweetbot window you already know.</p>
+          </div>
+          <figure class="shot win"><img src="timeline.png" width="673" height="740" alt="atbot's timeline in Tweetbot's window: a reply with a grey To line naming who it answers, then posts with link cards."></figure>
+          <a class="card" href="https://github.com/orta/tweetbot-to-atbot/releases/latest">
+            <div class="inner">
+              <div class="title">Download Atbotify</div>
+              <div class="desc">Free and open source. Needs macOS 11 or later and Tweetbot 3 from the Mac App Store.</div>
+            </div>
+            <div class="domain"><svg><use href="#i-globe"/></svg>github.com</div>
+          </a>
+          <div class="actions"></div>
+        </div>
+      </article>
+
+      <article class="post" data-feed="home">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="text">
+            <p>atbot isn't trying to replace the Bluesky app. It's an in-between tool: Bluesky's people, in the calm, chronological, keyboard-friendly Mac client that Twitter folks lived in for a decade.</p>
+            <p>Keep the Bluesky app for everything else. Open atbot when you want to read your people, in order, in a real Mac window. It's a bridge until a native Mac Bluesky client as good as Tweetbot was arrives.</p>
+          </div>
+          <a class="quote" href="https://github.com/orta/tweetbot-to-atbot#readme">
+            <div class="meta"><div class="mark avatar-sm avatar-orta"><span>O</span></div><b>Orta Therox</b><span class="handle">@orta.io</span></div>
+            <p>I loved Tweetbot! God, those were the days. Social media felt like it was actually about people, and there wasn't a constant push for an algorithm to eat your time.</p>
+          </a>
+          <div class="actions"></div>
+        </div>
+      </article>
+
+      <!-- What works -->
+      <article class="post continues" data-feed="works">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="text">
+            <p>What works, in the everyday places you'd reach for <span class="count">1/4</span></p>
+            <p>Your home timeline, plus your saved Bluesky feeds and lists in the Timeline title menu: Discover, Mutuals, Quiet Posters, whatever you've pinned. Posting, replying, liking, reposting, following and deleting all write real Bluesky records.</p>
+          </div>
+          <div class="actions"></div>
+        </div>
+      </article>
+      <article class="post continues" data-feed="works">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="text">
+            <p>Notifications are back. Tweetbot's old Activity view, which went dark in 2018, shows likes, reposts, follows and quotes as tidy rows ("Sam and 3 others liked your post") between your mentions and replies. <span class="count">2/4</span></p>
+          </div>
+          <figure class="shot win"><img src="notifications.png" width="673" height="740" loading="lazy" alt="atbot's Notifications tab: rows of likes and follows, some collated like 'and 3 others followed you', each with the people's avatars."></figure>
+          <div class="actions"></div>
+        </div>
+      </article>
+      <article class="post continues" data-feed="works">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="text">
+            <p>Direct messages, with read state kept in sync with Bluesky. Search with <code>from:</code>, <code>filter:media</code> and friends, trending topics and saved searches. Your Likes, followers, profiles and "Follows you". <span class="count">3/4</span></p>
+          </div>
+          <div class="actions"></div>
+        </div>
+      </article>
+      <article class="post" data-feed="works">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="text">
+            <p>Photos, videos, GIFs, quote posts, link cards and labeler badges all show up. <span class="count">4/4</span></p>
+            <p>Not there yet: attaching photos to posts and DMs, and <code>OR</code> in searches.</p>
+          </div>
+          <div class="actions"></div>
+        </div>
+      </article>
+
+      <!-- Install -->
+      <article class="post continues" data-feed="install">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="text">
+            <p>Setting it up takes a few minutes <span class="count">1/2</span></p>
+            <ol>
+              <li><b>Install Tweetbot 3</b> from the Mac App Store. It's no longer on sale, so look under your account → Purchased.</li>
+              <li><b>Download Atbotify</b> from the <a href="https://github.com/orta/tweetbot-to-atbot/releases/latest">latest release</a> and open it.</li>
+              <li><b>Make an app password</b>: Atbotify's Create password button opens Bluesky's App Passwords settings. Tick "Allow access to your direct messages" if you want your DMs.</li>
+              <li><b>Enter your handle and the app password</b>, then click Create atbot… and choose where to save it.</li>
+            </ol>
+          </div>
+          <figure class="shot ab"><img src="atbotify.png" width="632" height="544" loading="lazy" alt="The Make atbot window: fields for the Tweetbot app and your Bluesky handle, a Create password button next to the app password field, and a Create atbot button."></figure>
+          <div class="actions"></div>
+        </div>
+      </article>
+      <article class="post" data-feed="install">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="text">
+            <p>atbot opens with your Bluesky timeline. To switch feeds, click the Timeline title at the top of the window. <span class="count">2/2</span></p>
+            <p>Your original Tweetbot is left untouched. atbot is a separate copy, made on your Mac, and you can delete it whenever you like.</p>
+          </div>
+          <div class="actions"></div>
+        </div>
+      </article>
+
+      <!-- Under the hood -->
+      <article class="post" data-feed="hood">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="text">
+            <p>Tweetbot still thinks it's talking to Twitter.</p>
+            <div class="flow" aria-label="Tweetbot's requests to api.twitter.com go to atbot's bridge inside the app, which talks to Bluesky">
+              <span>Tweetbot</span><i>→</i><s>api.twitter.com</s><i>→</i><span class="us">atbot bridge, in the app</span><i>→</i><span>Bluesky</span>
+            </div>
+            <p>Atbotify adds a small library to your copy of Tweetbot. It catches the app's requests to Twitter and answers them from inside the app, translating Bluesky's atproto API into the shapes Tweetbot expects. There's no server to run and no port to manage. Every pixel is Tweetbot's own.</p>
+          </div>
+          <a class="card" href="https://github.com/orta/tweetbot-to-atbot/blob/main/CLAUDE.md">
+            <div class="inner">
+              <div class="title">The reverse-engineering notes</div>
+              <div class="desc">How the injection, the OAuth dance, notifications, DMs and video playback were coaxed back to life.</div>
+            </div>
+            <div class="domain"><svg><use href="#i-globe"/></svg>github.com</div>
+          </a>
+          <div class="actions"></div>
+        </div>
+      </article>
+
+      <!-- FAQ -->
+      <article class="post continues" data-feed="faq">
+        <div class="gutter"><div class="mark avatar avatar-you" aria-hidden="true"><svg><use href="#i-user"/></svg></div></div>
+        <div class="body">
+          <div class="meta"><b>You</b><span class="handle">@you</span></div>
+          <div class="text"><p>Why not just use the Bluesky app?</p></div>
+        </div>
+      </article>
+      <article class="post" data-feed="faq">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="to">To @you</div>
+          <div class="text"><p>You should keep it! atbot is for when you want a quiet, chronological, native Mac window onto the people you follow, with the shortcuts and gestures you already have in your fingers.</p></div>
+          <div class="actions"></div>
+        </div>
+      </article>
+
+      <article class="post continues" data-feed="faq">
+        <div class="gutter"><div class="mark avatar avatar-you" aria-hidden="true"><svg><use href="#i-user"/></svg></div></div>
+        <div class="body">
+          <div class="meta"><b>You</b><span class="handle">@you</span></div>
+          <div class="text"><p>Will Tapbots ever make a Bluesky app?</p></div>
+        </div>
+      </article>
+      <article class="post" data-feed="faq">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="to">To @you</div>
+          <div class="text"><p>They're working on one! <a href="https://bsky.app/profile/phoenix.tapbots.com">Phoenix</a> is an upcoming Bluesky client for iPhone, iPad and Mac from the makers of Tweetbot and Ivory. When it lands, it's the real successor, and atbot can happily retire. It's only here for the in-between.</p></div>
+          <a class="card" href="https://tapbots.com/phoenix">
+            <div class="inner">
+              <div class="title">Phoenix by Tapbots</div>
+              <div class="desc">An upcoming Bluesky client for iOS, iPadOS and Mac. Follow @phoenix.tapbots.com for news.</div>
+            </div>
+            <div class="domain"><svg><use href="#i-globe"/></svg>tapbots.com</div>
+          </a>
+          <div class="actions"></div>
+        </div>
+      </article>
+
+      <article class="post continues" data-feed="faq">
+        <div class="gutter"><div class="mark avatar avatar-you" aria-hidden="true"><svg><use href="#i-user"/></svg></div></div>
+        <div class="body">
+          <div class="meta"><b>You</b><span class="handle">@you</span></div>
+          <div class="text"><p>Is it safe to give it my Bluesky login?</p></div>
+        </div>
+      </article>
+      <article class="post" data-feed="faq">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="to">To @you</div>
+          <div class="text"><p>Use an app password, never your main one. It only lives inside your atbot copy, and you can revoke it in Bluesky's settings at any time. Atbotify builds atbot on your Mac; nothing is uploaded.</p></div>
+          <div class="actions"></div>
+        </div>
+      </article>
+
+      <article class="post continues" data-feed="faq">
+        <div class="gutter"><div class="mark avatar avatar-you" aria-hidden="true"><svg><use href="#i-user"/></svg></div></div>
+        <div class="body">
+          <div class="meta"><b>You</b><span class="handle">@you</span></div>
+          <div class="text"><p>I never bought Tweetbot. Can I still use this?</p></div>
+        </div>
+      </article>
+      <article class="post" data-feed="faq">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="to">To @you</div>
+          <div class="text"><p>Sorry, no. atbot transforms your own copy of Tweetbot 3.5.8, the last version, and never ships Tapbots' app. If you bought it back in the day, it's still in your App Store purchases.</p></div>
+          <div class="actions"></div>
+        </div>
+      </article>
+
+      <article class="post continues" data-feed="faq">
+        <div class="gutter"><div class="mark avatar avatar-you" aria-hidden="true"><svg><use href="#i-user"/></svg></div></div>
+        <div class="body">
+          <div class="meta"><b>You</b><span class="handle">@you</span></div>
+          <div class="text"><p>Is this made by Tapbots or Bluesky?</p></div>
+        </div>
+      </article>
+      <article class="post" data-feed="faq">
+        <div class="gutter"><div class="mark avatar"><span>@</span></div></div>
+        <div class="body">
+          <div class="meta"><b>atbot</b><span class="handle">Bluesky in Tweetbot</span></div>
+          <div class="to">To @you</div>
+          <div class="text"><p>No. It's an unofficial, personal project by <a href="https://bsky.app/profile/orta.io">@orta.io</a>, not affiliated with Tapbots or Bluesky. Tweetbot is Tapbots' trademark. The <a href="https://github.com/orta/tweetbot-to-atbot#legal">README's legal section</a> has the details.</p></div>
+          <div class="actions"></div>
+        </div>
+      </article>
+
+    </div>
+    <p class="empty" id="empty">No posts match that search.</p>
+  </main>
+
+  <!-- Right: search, sections, requirements -->
+  <aside class="right">
+    <label class="search">
+      <svg aria-hidden="true"><use href="#i-search"/></svg>
+      <span class="sr-only">Search this page</span>
+      <input id="q" type="search" placeholder="Search" autocomplete="off">
+    </label>
+    <ul class="feeds">
+      <li><a href="#home" data-tab="home"><span class="ico" style="background:#1083fe"><svg><use href="#i-home"/></svg></span>Home</a></li>
+      <li><a href="#works" data-tab="works"><span class="ico" style="background:#8b5cf6"><svg><use href="#i-spark"/></svg></span>What works</a></li>
+      <li><a href="#install" data-tab="install"><span class="ico" style="background:#10b981"><svg><use href="#i-down"/></svg></span>Install</a></li>
+      <li><a href="#hood" data-tab="hood"><span class="ico" style="background:#f59e0b"><svg><use href="#i-layers"/></svg></span>Under the hood</a></li>
+      <li><a href="#faq" data-tab="faq"><span class="ico" style="background:#ec4899"><svg><use href="#i-help"/></svg></span>FAQ</a></li>
+      <li class="more"><a href="https://github.com/orta/tweetbot-to-atbot"><span class="ico"><svg><use href="#i-github"/></svg></span>Source on GitHub</a></li>
+    </ul>
+    <section class="box" aria-labelledby="needs">
+      <h2 id="needs"><svg><use href="#i-check"/></svg>You'll need</h2>
+      <ol>
+        <li><span>A Mac on macOS 11 or later</span></li>
+        <li><span>Tweetbot 3 from the Mac App Store</span></li>
+        <li><span>A Bluesky account and an app password</span></li>
+      </ol>
+    </section>
+    <div class="foot">
+      <a href="https://github.com/orta/tweetbot-to-atbot">GitHub</a> · <a href="https://github.com/orta/tweetbot-to-atbot/releases">Releases</a> · <a href="https://github.com/orta/tweetbot-to-atbot/issues">Issues</a>
+      <p>An unofficial project. Not affiliated with Bluesky or Tapbots.</p>
+    </div>
+  </aside>
+</div>
+
+<nav class="bar" aria-label="Sections">
+  <a href="#home" data-tab="home" aria-label="Home"><svg><use href="#i-home"/></svg></a>
+  <a href="#works" data-tab="works" aria-label="What works"><svg><use href="#i-spark"/></svg></a>
+  <a href="#install" data-tab="install" aria-label="Install"><svg><use href="#i-down"/></svg></a>
+  <a href="#hood" data-tab="hood" aria-label="Under the hood"><svg><use href="#i-layers"/></svg></a>
+  <a href="#faq" data-tab="faq" aria-label="FAQ"><svg><use href="#i-help"/></svg></a>
+</nav>
+<a class="fab" href="https://github.com/orta/tweetbot-to-atbot/releases/latest" aria-label="Download Atbotify"><svg><use href="#i-down"/></svg></a>
+
+<script>
+  (function () {
+    var repo = "https://github.com/orta/tweetbot-to-atbot";
+    var share = "https://bsky.app/intent/compose?text=" + encodeURIComponent("atbot turns Tweetbot for Mac into a Bluesky client https://orta.io/tweetbot-to-atbot/");
+    var icon = function (id) { return '<svg aria-hidden="true"><use href="#' + id + '"/></svg>'; };
+    var row =
+      '<a href="' + repo + '/issues" title="Questions? Open an issue">' + icon("i-reply") + '<span class="sr-only">Ask a question</span></a>' +
+      '<a href="' + share + '" title="Share on Bluesky">' + icon("i-repost") + '<span class="sr-only">Share on Bluesky</span></a>' +
+      '<a class="like" href="' + repo + '" title="Star it on GitHub">' + icon("i-heart") + '<span class="sr-only">Star on GitHub</span></a>' +
+      '<a href="' + repo + '#readme" title="Read the README">' + icon("i-dots") + '<span class="sr-only">Read more</span></a>';
+    document.querySelectorAll(".actions").forEach(function (el) { el.innerHTML = row; });
+
+    // Feed tabs. With no script every post shows, in order.
+    var tabs = ["home", "works", "install", "hood", "faq"];
+    var posts = Array.prototype.slice.call(document.querySelectorAll("#feed .post"));
+    var q = document.getElementById("q");
+    var empty = document.getElementById("empty");
+
+    function current() {
+      var t = location.hash.slice(1);
+      return tabs.indexOf(t) >= 0 ? t : "home";
+    }
+    function render() {
+      var tab = current();
+      var needle = (q.value || "").trim().toLowerCase();
+      var shown = 0;
+      posts.forEach(function (p) {
+        // Home is everything; a search looks across every feed.
+        var inFeed = needle || tab === "home" || p.dataset.feed === tab;
+        var match = !needle || p.textContent.toLowerCase().indexOf(needle) >= 0;
+        p.hidden = !(inFeed && match);
+        if (!p.hidden) shown++;
+      });
+      // A thread's line only runs into a post that's showing.
+      posts.forEach(function (p, i) {
+        var next = posts[i + 1];
+        p.classList.toggle("continues", p.dataset.thread === "1" && !!next && !next.hidden && !p.hidden);
+      });
+      empty.classList.toggle("on", shown === 0);
+      document.querySelectorAll("[data-tab]").forEach(function (a) {
+        if (a.dataset.tab === tab && !needle) a.setAttribute("aria-current", "page");
+        else a.removeAttribute("aria-current");
+      });
+    }
+    posts.forEach(function (p) { if (p.classList.contains("continues")) p.dataset.thread = "1"; });
+    window.addEventListener("hashchange", function () { q.value = ""; render(); window.scrollTo(0, 0); });
+    q.addEventListener("input", render);
+    render();
+  })();
+</script>
+</body>
+</html>

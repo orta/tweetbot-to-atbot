@@ -43,7 +43,10 @@ timeline, profiles, and mentions rendering in Tweetbot's original native UI.
 > Tweetbot's servers are gone and its Twitter OAuth is dead, so the app is otherwise a
 > brick. atbot brings it back to life pointed at Bluesky instead.
 
-![atbot showing a Bluesky custom feed — photos, mentions and a quote post — in Tweetbot's UI](docs/screenshot.png)
+<p>
+  <img src="docs/timeline.png" width="49%" alt="atbot's timeline in Tweetbot's window: a reply showing who it's to, and posts with link cards">
+  <img src="docs/notifications.png" width="49%" alt="atbot's Notifications tab: likes and follows collated into rows, like Tweetbot's old Activity view">
+</p>
 
 ## Status
 
