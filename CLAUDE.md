@@ -214,6 +214,20 @@ real click.
   NSStackView) and get no badges yet. Only one debugger can attach to atbot at a time (a second
   `lldb -p` fails with "already being debugged"). A debugger that goes away without detaching
   leaves atbot stopped and traced (`ps -o stat` = `TX`), and only killing it recovers.
+- **Author stats in the post detail header**: `PTHTweetbotStatusDetailStatusView` (main binary)
+  is Auto Layout: stack views hold the avatar, `_usernameLabel` (stretches across the whole
+  row) and `_screenNameLabel` (hugs), and `_followStatusLabel` (the "FOLLOWS YOU" pill, a
+  direct subview) sits 5pt after the handle with trailing ≤ view − 10. It keeps its frame
+  while hidden. A status' embedded user comes from a post author (`ProfileViewBasic`, so
+  `followers_count` etc. are 0), so redirect.m (`installAuthorStatsHooks`) asks the bridge's
+  own `users/show` for the counts (cached 5 min, in-flight requests merged; it only takes an
+  answer whose `id_str` matches, since an unknown id falls back to the signed-in user). After
+  `setStatus:` it adds two right-aligned labels on the name's and handle's baselines, and its
+  `-layout` hook hides a line unless it fits whole (the name's text, the pill's frame). Its
+  attributed string needs an explicit clipping paragraph style or it word-wraps inside the
+  one-line label and loses its tail. `atbot:///status/<id>` opens a post's detail (handy for
+  tests), and the id must be one the bridge has served this launch. Two detail views get
+  built per open: an off-screen sizing one and the real one.
 - **Detail view re-fetch**: opening a post calls `statuses/show/<id>.json` and Tweetbot
   **merges** the response into its cached status — an empty `{}` wipes media, quote and
   counts. Ids resolve through the post registry (repost wrapper ids too, carrying the reason).
@@ -440,6 +454,8 @@ real click.
   `can_dm` from the recipient's `allowIncoming` chat setting.
 - **Label badges**: labelers' labels after the author's name in timeline rows and quotes, with
   the labeler's avatar, following the user's label settings.
+- **Author stats**: the post detail header shows the author's followers · following and posts
+  top right, and gives way to a long name or the "Follows you" pill.
 - **Notifications tab**: the Mentions tab shows Tweetbot's own Activity view: likes, reposts,
   follows and quotes as collated rows ("X and 3 others followed you.") between mentions and
   replies; rows open the post or the follower. Mentions page through older notifications.

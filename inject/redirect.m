@@ -487,6 +487,216 @@ static void installLabelBadgeHooks(void) {
     tblog(@"label badge hooks: update=%d layout=%d", orig_nameLabelUpdate != NULL, orig_nameLabelLayout != NULL);
 }
 
+// ---- Author stats in the post detail header ----------------------------------
+// The detail view (PTHTweetbotStatusDetailStatusView) shows the author's name and @handle
+// next to the avatar, with an empty space on the right. Fill it with the author's counts,
+// right-aligned on the same baselines as the two name lines:
+//     Name                     56.7K followers · 890 following
+//     @handle                                       7,890 posts
+// The status' embedded user came from a post's author (ProfileViewBasic, no counts), so
+// Tweetbot's user model has zeros. The counts come from the bridge's own users/show
+// (getProfile), the same call Tweetbot makes for a profile, so this works against the
+// in-process bridge and the Node prototype alike.
+// Layout: the header is Auto Layout (stack views). Both lines end at the view's trailing
+// edge - 10, where the "Follows you" pill (_followStatusLabel, inline 5pt after the
+// @handle) also stops. The name label spans the whole row, so line 1 can't be constrained
+// against it: -layout hides it when it would run into the name's text. Line 2 is
+// constrained after the pill and hides when squeezed. The name always wins.
+
+@interface AtbotStatsLabel : NSTextField
+@end
+@implementation AtbotStatsLabel
+- (NSView *)hitTest:(NSPoint)p { return nil; } // clicks go to the header as before
+@end
+
+@interface AtbotAuthorStats : NSObject
+@property (nonatomic, strong) NSTextField *countsLabel; // followers · following, on the name's baseline
+@property (nonatomic, strong) NSTextField *postsLabel;  // posts, on the @handle's baseline
+@property (nonatomic, copy) NSString *userId;
+@property (nonatomic) BOOL loaded;
+@end
+@implementation AtbotAuthorStats
+@end
+
+static const CGFloat kStatsTrailing = 10, kStatsGap = 12;
+
+static const void *kAuthorStatsKey = &kAuthorStatsKey;
+static NSMutableDictionary<NSString *, NSDictionary *> *gUserStats;          // user id -> { followers, following, posts, at }
+static NSMutableDictionary<NSString *, NSMutableArray *> *gUserStatsWaiters; // user id -> callbacks, while in flight
+static const NSTimeInterval kUserStatsTTL = 300;
+
+// Cached counts for a user id (maybe stale, maybe nil). A missing or stale entry is
+// fetched, and `loaded` runs on the main queue with the result. Main thread only.
+static NSDictionary *userStats(NSString *uid, void (^loaded)(NSDictionary *stats)) {
+    if (!gUserStats) { gUserStats = [NSMutableDictionary dictionary]; gUserStatsWaiters = [NSMutableDictionary dictionary]; }
+    NSDictionary *hit = gUserStats[uid];
+    if (hit && -[hit[@"at"] timeIntervalSinceNow] < kUserStatsTTL) return hit;
+    NSMutableArray *waiters = gUserStatsWaiters[uid];
+    if (waiters) { [waiters addObject:loaded]; return hit; }
+    gUserStatsWaiters[uid] = [NSMutableArray arrayWithObject:loaded];
+    NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/1.1/users/show.json?user_id=%@", kBridgePort, uid]];
+    [[NSURLSession.sharedSession dataTaskWithURL:u completionHandler:^(NSData *data, __unused NSURLResponse *resp, NSError *error) {
+        id user = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+        NSDictionary *stats = nil;
+        // users/show answers an id it doesn't know with the signed-in user: only take a match.
+        if ([user isKindOfClass:NSDictionary.class] && [[user[@"id_str"] description] isEqualToString:uid]
+            && [user[@"followers_count"] isKindOfClass:NSNumber.class]) {
+            stats = @{ @"followers": user[@"followers_count"], @"following": user[@"friends_count"] ?: @0,
+                       @"posts": user[@"statuses_count"] ?: @0, @"at": NSDate.date };
+        } else {
+            tblog(@"author stats: no profile for %@ (%@)", uid, error ?: @"id mismatch");
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (stats) gUserStats[uid] = stats;
+            NSArray *ws = gUserStatsWaiters[uid];
+            [gUserStatsWaiters removeObjectForKey:uid];
+            for (void (^w)(NSDictionary *) in ws) w(gUserStats[uid]);
+        });
+    }] resume];
+    return hit;
+}
+
+// 7,890 · 12.3K · 123K · 1.2M
+static NSString *compactCount(NSNumber *n) {
+    double v = n.doubleValue;
+    if (v < 10000) {
+        static NSNumberFormatter *f; static dispatch_once_t once;
+        dispatch_once(&once, ^{ f = [NSNumberFormatter new]; f.numberStyle = NSNumberFormatterDecimalStyle; });
+        return [f stringFromNumber:n] ?: n.stringValue;
+    }
+    NSString *suffix = @"K"; double scaled = v / 1000;
+    if (v >= 1e6) { suffix = @"M"; scaled = v / 1e6; }
+    NSString *s = scaled >= 100 ? [NSString stringWithFormat:@"%.0f", floor(scaled)]
+                                : [NSString stringWithFormat:@"%.1f", floor(scaled * 10) / 10];
+    if ([s hasSuffix:@".0"]) s = [s substringToIndex:s.length - 2];
+    return [s stringByAppendingString:suffix];
+}
+
+static NSAttributedString *statsLine(NSArray<NSArray *> *parts, NSFont *font, NSColor *numColor, NSColor *textColor) {
+    NSFont *bold = [NSFont systemFontOfSize:font.pointSize weight:NSFontWeightSemibold];
+    // Without a paragraph style the string word-wraps inside the one-line label, and the
+    // wrapped tail is cut off.
+    NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
+    para.alignment = NSTextAlignmentRight;
+    para.lineBreakMode = NSLineBreakByClipping;
+    NSDictionary *plain = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: textColor, NSParagraphStyleAttributeName: para };
+    NSDictionary *number = @{ NSFontAttributeName: bold, NSForegroundColorAttributeName: numColor, NSParagraphStyleAttributeName: para };
+    NSMutableAttributedString *s = [NSMutableAttributedString new];
+    for (NSArray *p in parts) { // @[number, word]
+        if (s.length) [s appendAttributedString:[[NSAttributedString alloc] initWithString:@"  ·  " attributes:plain]];
+        [s appendAttributedString:[[NSAttributedString alloc] initWithString:compactCount(p[0]) attributes:number]];
+        [s appendAttributedString:[[NSAttributedString alloc] initWithString:[@" " stringByAppendingString:p[1]] attributes:plain]];
+    }
+    return s;
+}
+
+// Show each line only if it fits whole (after the original -layout has placed everything).
+static void fitAuthorStats(NSView *view, AtbotAuthorStats *a) {
+    if (!a.loaded || view.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) {
+        a.countsLabel.hidden = a.postsLabel.hidden = YES;
+        return;
+    }
+    NSTextField *name = msg0(view, "usernameLabel");
+    NSView *pill = msg0(view, "followStatusLabel"); // a direct subview; keeps its frame while hidden
+    CGFloat end = NSMaxX(view.bounds) - kStatsTrailing;
+    CGFloat nameEnd = NSMinX([view convertRect:name.bounds fromView:name]) + name.cell.cellSize.width;
+    a.countsLabel.hidden = end - ceil(a.countsLabel.intrinsicContentSize.width) < nameEnd + kStatsGap;
+    a.postsLabel.hidden = end - ceil(a.postsLabel.intrinsicContentSize.width) < NSMaxX(pill.frame) + kStatsGap;
+}
+
+static void renderAuthorStats(NSView *view, AtbotAuthorStats *a, NSDictionary *stats) {
+    a.loaded = stats != nil;
+    view.needsLayout = YES;
+    if (!stats) { a.countsLabel.hidden = a.postsLabel.hidden = YES; return; }
+    NSTextField *name = msg0(view, "usernameLabel"), *handle = msg0(view, "screenNameLabel");
+    NSFont *base = handle.font ?: [NSFont systemFontOfSize:13];
+    NSFont *font = [NSFont systemFontOfSize:MAX(10, base.pointSize - 1)];
+    NSColor *numColor = name.textColor ?: NSColor.labelColor, *textColor = handle.textColor ?: NSColor.secondaryLabelColor;
+    long long followers = [stats[@"followers"] longLongValue], posts = [stats[@"posts"] longLongValue];
+    a.countsLabel.attributedStringValue = statsLine(@[ @[ stats[@"followers"], followers == 1 ? @"follower" : @"followers" ],
+                                                      @[ stats[@"following"], @"following" ] ], font, numColor, textColor);
+    a.postsLabel.attributedStringValue = statsLine(@[ @[ stats[@"posts"], posts == 1 ? @"post" : @"posts" ] ], font, numColor, textColor);
+}
+
+static AtbotAuthorStats *authorStatsFor(NSView *view) {
+    AtbotAuthorStats *a = objc_getAssociatedObject(view, kAuthorStatsKey);
+    if (a) return a;
+    NSView *name = msg0(view, "usernameLabel"), *handle = msg0(view, "screenNameLabel"), *pill = msg0(view, "followStatusLabel");
+    if (!name || !handle || !pill) return nil;
+    a = [AtbotAuthorStats new];
+    NSTextField *(^label)(NSView *) = ^NSTextField *(NSView *line) {
+        NSTextField *f = [AtbotStatsLabel labelWithString:@""];
+        f.translatesAutoresizingMaskIntoConstraints = NO;
+        f.alignment = NSTextAlignmentRight;
+        f.lineBreakMode = NSLineBreakByClipping;
+        f.hidden = YES;
+        [f setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [f setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [view addSubview:f];
+        [NSLayoutConstraint activateConstraints:@[
+            [f.firstBaselineAnchor constraintEqualToAnchor:line.firstBaselineAnchor],
+            [f.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-kStatsTrailing],
+        ]];
+        return f;
+    };
+    a.countsLabel = label(name);
+    a.postsLabel = label(handle);
+    [a.postsLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:pill.trailingAnchor constant:kStatsGap].active = YES;
+    objc_setAssociatedObject(view, kAuthorStatsKey, a, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return a;
+}
+
+static void updateAuthorStats(NSView *view) {
+    @try {
+        AtbotAuthorStats *a = authorStatsFor(view);
+        if (!a) return;
+        id status = msg0(view, "status");
+        id user = status ? msg0(status, "user") : nil;
+        NSString *uid = user ? objectTIDString(user) : nil;
+        NSNumber *tid = status ? msg0(status, "originalTIDValue") : nil;
+        if (tid && bridge_card_url(tid.stringValue)) uid = nil; // a link card's made-up "user"
+        a.userId = uid;
+        if (!uid.length) { renderAuthorStats(view, a, nil); return; }
+        __weak NSView *weakView = view;
+        NSDictionary *stats = userStats(uid, ^(NSDictionary *loaded) {
+            NSView *v = weakView;
+            AtbotAuthorStats *cur = v ? objc_getAssociatedObject(v, kAuthorStatsKey) : nil;
+            if ([cur.userId isEqualToString:uid]) renderAuthorStats(v, cur, loaded);
+        });
+        renderAuthorStats(view, a, stats);
+    } @catch (id e) { tblog(@"author stats failed: %@", e); }
+}
+
+static IMP orig_detailSetStatus, orig_detailColorChanged, orig_detailFontChanged, orig_detailLayout;
+static void my_detailLayout(NSView *self, SEL _cmd) {
+    ((void(*)(id, SEL))orig_detailLayout)(self, _cmd);
+    AtbotAuthorStats *a = objc_getAssociatedObject(self, kAuthorStatsKey);
+    if (a) @try { fitAuthorStats(self, a); } @catch (__unused id e) {}
+}
+static void my_detailSetStatus(NSView *self, SEL _cmd, id status) {
+    ((void(*)(id, SEL, id))orig_detailSetStatus)(self, _cmd, status);
+    updateAuthorStats(self);
+}
+static void my_detailColorChanged(NSView *self, SEL _cmd) {
+    ((void(*)(id, SEL))orig_detailColorChanged)(self, _cmd);
+    if (objc_getAssociatedObject(self, kAuthorStatsKey)) updateAuthorStats(self);
+}
+static void my_detailFontChanged(NSView *self, SEL _cmd) {
+    ((void(*)(id, SEL))orig_detailFontChanged)(self, _cmd);
+    if (objc_getAssociatedObject(self, kAuthorStatsKey)) updateAuthorStats(self);
+}
+
+static void installAuthorStatsHooks(void) {
+    Class d = objc_getClass("PTHTweetbotStatusDetailStatusView");
+    if (!d) { tblog(@"PTHTweetbotStatusDetailStatusView not found (no author stats)"); return; }
+    hookInstance(d, sel_registerName("setStatus:"), (IMP)my_detailSetStatus, &orig_detailSetStatus);
+    hookInstance(d, sel_registerName("colorAppearanceDidChange"), (IMP)my_detailColorChanged, &orig_detailColorChanged);
+    hookInstance(d, sel_registerName("fontAppearanceDidChange"), (IMP)my_detailFontChanged, &orig_detailFontChanged);
+    hookInstance(d, sel_registerName("layout"), (IMP)my_detailLayout, &orig_detailLayout);
+    tblog(@"author stats hooks: setStatus=%d color=%d font=%d layout=%d", orig_detailSetStatus != NULL,
+          orig_detailColorChanged != NULL, orig_detailFontChanged != NULL, orig_detailLayout != NULL);
+}
+
 // ---- Tab shortcuts from any window -------------------------------------------
 // View → Tabs (Timeline ⌘1 … Lists ⌘8) sends a nil-targeted -changeTab: (the item's tag
 // picks the tab). Only PTHTweetbotMainViewController implements it, so it's in the
@@ -670,6 +880,7 @@ static void tweetbot_atproto_init(void) {
         installWebURLHooks();
         installLinkCardHooks();
         installLabelBadgeHooks();
+        installAuthorStatsHooks();
         installTabShortcutFallback();
         installDMReadHook();
         installMessagesStoreFallback();
