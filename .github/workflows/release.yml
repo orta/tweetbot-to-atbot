@@ -92,11 +92,15 @@ jobs:
           # empty array is an unbound-variable error under set -u (it broke v0.1.0's publish).
           PRERELEASE=""
           case "$TAG" in *-*) PRERELEASE="--prerelease" ;; esac   # v1.0.0-beta.1 -> prerelease
+          # Written notes for this tag, if there are any, go first; GitHub's generated
+          # changelog link follows them.
+          NOTES=""
+          if [ -f ".github/release-notes/$TAG.md" ]; then NOTES="--notes-file .github/release-notes/$TAG.md"; fi
           gh release create "$TAG" \
             "${{ steps.build.outputs.dmg }}" "${{ steps.build.outputs.dmg_sha256_file }}" \
             "${{ steps.build.outputs.zip }}" "${{ steps.build.outputs.sha256_file }}" \
             --title "Atbotify ${{ steps.build.outputs.version }}" \
-            --generate-notes --verify-tag $PRERELEASE
+            $NOTES --generate-notes --verify-tag $PRERELEASE
 
       - name: Remove signing material
         if: always()

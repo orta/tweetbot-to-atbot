@@ -9,10 +9,14 @@ Now, Tapbots have [Ivory](https://tapbots.com/ivory/) for Mastodon users, but th
 committed to Bluesky so I wondered if I could use code-injection to make it possible to run
 support for atproto as an injected dylib inside the app.
 
-Turns out, you can! So, I've cleaned it up a bunch and have given it a few hours of usage.
+Turns out, you can! So, I've cleaned it up a bunch and have given it a week of daily usage.
 
 This repo contains a macOS app, for modding an existing copy of Tweetbot which you should be
 able to install from the Mac App Store.
+
+Everything under here is Claudish
+
+----
 
 ## Install
 
@@ -20,12 +24,12 @@ You need a Mac running macOS 11 or later, and a Bluesky account.
 
 1. **Install Tweetbot 3** from the Mac App Store, so it's at `/Applications/Tweetbot.app`.
    It's no longer on sale, so look in the App Store under your account → Purchased.
-2. **Download `Atbotify-<version>.zip`** from the
-   [latest release](https://github.com/orta/tweetbot-to-atbot/releases/latest), unzip it
-   and open **Atbotify**.
-3. **Make an app password** at bsky.app → Settings → Privacy and Security → App Passwords.
-   Don't use your main password. Tick **Allow access to your direct messages** if you want
-   your DMs in atbot.
+2. **Download `Atbotify-<version>.dmg`** from the
+   [latest release](https://github.com/orta/tweetbot-to-atbot/releases/latest), open it and
+   drag **Atbotify** into Applications.
+3. **Make an app password**: open Atbotify and click **Create password**, which opens
+   Bluesky's App Passwords settings. Don't use your main password. Tick **Allow access to
+   your direct messages** if you want your DMs in atbot.
 4. **Enter your handle and the app password**, then click **Create atbot…** and choose
    where to save it.
 
@@ -72,13 +76,10 @@ Working today (verified end-to-end against a real account on a custom PDS):
 - ✅ **In-process bridge** — the whole translation layer runs inside the app (no Node,
   no external server, no open port you manage). A built `atbot.app` is self-contained.
 - ✅ Credentials baked in at build time (`Contents/Resources/atproto.json`)
-- ✅ **Dependency-free native builder** — a "Make atbot" Mac app transforms your installed
-  Tweetbot with nothing but macOS (no Xcode / Python / Node / LIEF needed by the end user)
 
 Not done yet:
 
 - 📷 Media upload (in posts and DMs), `OR` in searches
-- 🔔 Notifications beyond mentions / replies
 
 ## How it works
 
@@ -106,15 +107,15 @@ notes (anti-tamper bypass, the OAuth uuid-correlation fix, the CloudKit crash fi
 The simplest path. You need a legitimately-installed **Tweetbot 3.5.8** at
 `/Applications/Tweetbot.app` (from your Mac App Store purchase — atbot transforms *your*
 copy and never redistributes Tapbots' binary) and nothing else: **no Xcode, no Python, no
-Node**. Grab `Atbotify.app` from the release, open it, point it at Tweetbot, enter your
-Bluesky handle + app password, and click **Create atbot…**. It writes a new `atbot.app`
-and launches it.
+Node**. Grab the `Atbotify` disk image from the release, drag it into Applications, open
+it, point it at Tweetbot, enter your Bluesky handle + app password, and click
+**Create atbot…**. It writes a new `atbot.app` and launches it.
 
 ![The "Make atbot" builder app: pick your Tweetbot, enter a Bluesky handle and app password, click Create atbot…](docs/atbotify.png)
 
-> Use a **Bluesky app password** (bsky.app → Settings → App Passwords), never your main
-> password — it's scoped and revocable. On a custom PDS, leave the PDS field blank and
-> atbot resolves it from your DID document, or fill it in explicitly.
+> Use a **Bluesky app password** (the **Create password** button opens bsky.app's App
+> Passwords settings), never your main password — it's scoped and revocable. Accounts on
+> a custom PDS work too: atbot finds the PDS from your handle's DID document.
 
 The builder runs the whole transform natively — anti-tamper patch, `LC_LOAD_DYLIB`
 injection, ad-hoc re-sign — using only `ditto` and `codesign`, which ship with macOS.

@@ -19,7 +19,9 @@ git push origin v1.0.0
 ```
 
 The [Release workflow](../.github/workflows/release.yml) builds, signs, notarizes, staples,
-and publishes a GitHub Release with the DMG, the zip and their `.sha256` files. A tag with a hyphen
+and publishes a GitHub Release with the DMG, the zip and their `.sha256` files. If
+`.github/release-notes/<tag>.md` exists (e.g. `v1.0.0.md`), it becomes the release notes,
+with GitHub's generated changelog link after it; commit it before pushing the tag. A tag with a hyphen
 (`v1.0.0-beta.1`) is published as a prerelease. Notarization usually takes a few minutes.
 
 To exercise the whole pipeline without publishing, run the workflow manually
