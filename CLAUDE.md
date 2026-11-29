@@ -26,7 +26,10 @@ Tweetbot hardcodes `https://api.twitter.com/...` and routes OAuth + REST through
    Tweetbot calls, backed by an ObjC atproto XRPC client + shape translators. `redirect.m`'s
    constructor calls `bridge_start()` and points `kBridgePort` at it. No Node, no external
    process — a built app is self-contained.
-3. **`bridge/*.mjs`** — the original dependency-free **Node prototype** of the same logic
+3. **`inject/notifications.m`** — the Notifications tab: hooks that hand the Mentions tab
+   Tweetbot's own (unused) notifications cursor and draw its activity rows with Tweetbot's own
+   (orphaned) activity cell. Its own constructor; the one place we do touch Tweetbot's UI.
+4. **`bridge/*.mjs`** — the original dependency-free **Node prototype** of the same logic
    (`server.mjs` routes, `atproto.mjs` client, `shapes.mjs` translation). Kept as the
    reference / for iterating on translation without rebuilding the app. `bridge.m` is a
    faithful port of these — **keep them in sync** when changing behavior.
@@ -51,7 +54,7 @@ open build/atbot.app
 
 `build-and-inject.sh` does: `ditto` Tweetbot → rename to **atbot** (CFBundleName/executable
 `atbot`, id `io.orta.atbot`, own `atbot://` URL scheme) → `patch-receipt.mjs` → compile the
-universal dylib (`redirect.m` + `bridge.m`) → inject `LC_LOAD_DYLIB` **into
+universal dylib (`redirect.m` + `bridge.m` + `notifications.m`) → inject `LC_LOAD_DYLIB` **into
 PTHCommon.framework in place** (`inject-framework.mjs`; no LIEF/Python — see the padding note
 below) → if `./atproto.json` exists, copy it into `Resources/` → re-sign ad-hoc inside-out
 with `scripts/modded.entitlements.plist`.
@@ -64,7 +67,7 @@ one (launch the binary directly so the env reaches it — `open` won't pass it).
 
 ### Dev loop
 
-- **Dylib code (`redirect.m` / `bridge.m`)** — after one `build-and-inject.sh`, use
+- **Dylib code (`redirect.m` / `bridge.m` / `notifications.m`)** — after one `build-and-inject.sh`, use
   **`bash scripts/dev.sh`** (`--log` to tail): recompiles just the dylib, swaps it into the
   existing `build/atbot.app`, re-signs, relaunches (~1.6s). It skips ditto/patch/inject (the
   load command is in PTHCommon and references the dylib by path) and leaves `Resources/` alone,
@@ -74,7 +77,7 @@ one (launch the binary directly so the env reaches it — `open` won't pass it).
 - **Translation logic, fastest** — iterate in the `bridge/*.mjs` Node prototype (external
   server + `TWEETBOT_BRIDGE_PORT`), then port to `bridge.m`.
 - **Builder** — `bash builder/package.sh` → `dist/Atbotify.app`.
-- Debug output: `tblog(@"…")` (non-static, shared by both dylib files) appends to
+- Debug output: `tblog(@"…")` (non-static, shared by all the dylib files) appends to
   `~/Library/Containers/io.orta.atbot/Data/Library/Application Support/tweetbot-atproto.log`
   (NSLog is swallowed for ad-hoc binaries).
 
@@ -195,6 +198,22 @@ real click.
   too), so the card's link text is itself the media entity. Card ids live in a card registry
   (`statuses/show`, `users/show`, permalinks). `redirect.m` hooks `-_quoteClicked:` on
   `PTHTweetbotStatusView` / `PTHTweetbotStatusDetailStatusView` so clicking a card opens the link.
+- **Label badges** (labelers' account labels, e.g. Puzzmo's `member` → "Puzzmonaut"): the
+  AppView only returns labels from labelers named in `atproto-accept-labelers` (the PDS
+  forwards it), so every AppView read sends the user's `labelersPref` dids (+ Bluesky's
+  moderation service `;redact`, as the app does). A label is a badge when a subscribed labeler
+  defines it (`getServices detailed=true` → `labelValueDefinitions`) with severity
+  inform/alert and the setting (`contentLabelPref` by labeler+val, else the def's
+  `defaultSetting`, else "warn") isn't "ignore". `bluesky-elder` defaults to ignore, which is
+  why the Bluesky app hides it. `userFromProfile` records badges by numeric user id
+  (`bridge_user_labels`). The name line of rows and quotes is `PTHTweetbotUserNameLabel` (main
+  binary: an NSView with `_primaryNameLabel`/`_secondaryNameLabel` NSTextFields). Its `-layout`
+  frames the name to the full bounds and puts the @handle at the name's measured width +
+  `_spaceWidth`. redirect.m hooks `-_update` and `-layout` to add a badge view in the handle's
+  spot and push the handle right. Follower lists use `PTHTweetbotStackedUserNameLabel` (an
+  NSStackView) and get no badges yet. Only one debugger can attach to atbot at a time (a second
+  `lldb -p` fails with "already being debugged"). A debugger that goes away without detaching
+  leaves atbot stopped and traced (`ps -o stat` = `TX`), and only killing it recovers.
 - **Detail view re-fetch**: opening a post calls `statuses/show/<id>.json` and Tweetbot
   **merges** the response into its cached status — an empty `{}` wipes media, quote and
   counts. Ids resolve through the post registry (repost wrapper ids too, carrying the reason).
@@ -235,9 +254,11 @@ real click.
   (`stableId(cursor)`) in a cursor map. An unknown cursor restarts at the top:
   `PTHTweetbotAccountDataTIDLoader` keeps its `next_cursor` in SQLite (`tid_loader_states`) across
   launches. That loader also pulls `blocks/ids`, `mutes/users/ids` and
-  `friendships/no_retweets/ids` for the account (not served yet). An unknown numeric user id stays
-  unknown here (empty page), never the signed-in user's lists. "Liked by"
-  (`PTHTweetbotStatusFavoritesCursor`) only reads the local `interactions` DB and sends no request.
+  `friendships/no_retweets/ids` for the account (not served yet: they fall through to `{}`). An
+  unknown numeric user id stays unknown here (empty page), never the signed-in user's lists.
+  "Liked by" (`PTHTweetbotStatusFavoritesCursor`) only reads the local `interactions` DB and
+  sends no request; that DB now exists and is filled (see Notifications), but "Liked by" itself
+  is untested since then.
 - **Relationship**: `friendships/show.json` → `relationship.source.{following, followed_by,
   blocking, blocked_by, muting, can_dm, want_retweets}` (`-[PTHTweetbotOtherUser
   updateRelationship:]`), filled from `getProfile`'s `viewer`. `can_dm` stays false until DMs exist.
@@ -248,13 +269,58 @@ real click.
 - **The App Group container (account directory)**: `+[PTHTweetbotAccount containerURL]` is
   Tapbots' App Group (`~/Library/Group Containers/9JTH7AWHE6.com.tapbots.Tweetbot3Mac`, which
   holds the original Tweetbot's data). It isn't nil, but with that entitlement stripped the
-  sandbox can't write there, so nothing per-account under `<tid>.accountd/` persists: `data.sql`
-  (follower/friend/block/mute ids, interactions), `messages.sql`, drafts, filters. The
-  `PTHTweetbotAccountData*Loader`s and "Liked by" never get a store. Only `messages.sql` is
-  redirected so far (`installMessagesStoreFallback` in redirect.m, into our own container,
-  while `-[PTHTweetbotAccountMessages initWithAccount:]` runs). Widening it would also restore
-  cached posts across launches, which needs the bridge's id registries to survive relaunches
-  first.
+  sandbox can't write there, so nothing per-account under `<tid>.accountd/` persists by
+  default. Two stores are redirected into our own container (`installMessagesStoreFallback` in
+  redirect.m: a thread-local flag makes `-[PTHTweetbotAccount accountDirectory]` answer
+  `~/Library/Application Support/<tid>.accountd` while their init runs): `messages.sql`
+  (`-[PTHTweetbotAccountMessages initWithAccount:]`) and `data.sql` (`-[PTHTweetbotAccountData
+  initWithAccount:]`: follower/friend/block/mute ids, autocomplete users, `interactions`). With
+  `data.sql` open the `PTHTweetbotAccountData*Loader`s start syncing (light: a couple of
+  `followers/ids` pages per launch). Drafts, filters, the account list and archived cursors
+  still don't persist. Widening it to those would restore cached posts across launches, which
+  needs the bridge's id registries to survive relaunches first.
+- **Notifications tab (Tweetbot's old Activity view, revived)** — `inject/notifications.m`.
+  Tapbots unplugged Activity when Twitter cut off the data (2018), but every piece is still in
+  3.5.8. Model: `-[PTHTweetbotCurrentUser notificationsCursor]` →
+  `PTHTweetbotCurrentUserNotificationsCursor` (TID pager) loads `mentions_timeline` like the
+  Mentions cursor. `processItems:type:block:` then reads ≤1024 rows from the local `interactions`
+  table for the loaded mentions' date window (`dispatchFindInteractionsSinceDate:untilDate:`),
+  drops `m`/`R` (the timeline has them), hydrates the rest (`loadIfNeeded:` → `statuses/lookup`,
+  `users/lookup`) and collates everything into `PTHTweetbotCurrentUserCollatedInteraction`s.
+  Each wraps one `-status` or a run of `-interactions` on one target ("X and 61 others liked:").
+  Every `dispatchFind…` first calls `-[PTHTweetbotAccountDataInteractionsLoader
+  _updateFromServerIfNeeded:]` (≤ once per 150 s): `GET
+  push.tapbots.com/tweetbot/3/interactions/<account tid>.json?since_tid=` (OAuth Echo header)
+  → `{since_tid, interactions: [[created_at unix s, action, source_user_tid,
+  source_status_tid, target_status_tid], …]}`, inserted as-is (`insert or replace`, PK =
+  the last four). Tweetbot stores `since_tid` (`interactionsSinceTID`) and sends it back. Actions
+  are ASCII: `f`=102 like, `r`=114 retweet, `F`=70 follow (no statuses), `q`=113 quote
+  (source = quoting post), `m`=109 / `R`=82 mention / reply. The SQLite wrapper binds `NSDate` as
+  `timeIntervalSince1970`. The bridge serves it from `listNotifications` (5 × 100) and
+  registers every post / actor named. `data.sql` outlives a launch and the registries don't, so
+  the first answer of a launch ignores `since_tid` and re-serves the window. Main binary:
+  `PTHTweetbotCollatedActivityCell` (`PTHColorGroupTableViewCell`: `-initWithColorGroupName:`,
+  `-setInteraction:`, `+cellHeightForInteraction:width:`, avatar clicks →
+  `[viewController pushUserProfile:completion:]`) is never instantiated: the controller that used
+  it is gone and the Mentions VC is `[super initWithTweetbotCursor:[user mentionsCursor]]`.
+  The hooks: answer that one `mentionsCursor` call with `notificationsCursor` (badges keep the
+  real Mentions cursor; the notifications cursor's `updateLastReadTID:` forwards to it), retitle
+  the header "Notifications", let `-[PTHTweetbotCursorController createItemsFromCursor]` (=
+  `[[cursor items] mutableCopy]` + a loading-older row) list status-wrapping items as their
+  `PTHTweetbotStatus` (so cells, actions, detail and read markers work unchanged), and give
+  interaction groups the activity cell in the base `tableView:heightOfRow:` /
+  `viewForTableColumn:row:` (every override `isKindOfClass:`-checks for `PTHTweetbotStatusCell`
+  first). Colour group **`standard_cell.notification`**: `-colorNamed:` looks up
+  `<group>_cell.<name>` in `Colors.plist`. A group without a text colour makes `setInteraction:`
+  throw (nil `NSForegroundColorAttributeName` from `textLabel.textColor`) inside AppKit layout,
+  which kills the app, so the hook `@try`s it. Opening a row (`viewStatusDetails:`, a click, and
+  `validateMenuItem:` for Tweet → View Details) pushes the target post, or the follower for a
+  follow. `defaults write io.orta.atbot atbotMentionsOnly -bool yes` brings back plain Mentions.
+  Tweetbot collates consecutive runs only, so likes on one post interleaved with others split
+  into several rows. Mentions now page: `mentionsFetch` reads notification pages until it has
+  `count` mentions/replies (≤5 pages, stopping at a refresh's `since_id` time), via `pagedFeed`.
+  Before, it read only the newest 100 notifications, and a run of likes left Mentions with a
+  handful of posts and no older page.
 - **DMs** (`PTHTweetbotAccountMessages`, Model): Twitter's DM events API.
   `direct_messages/events/list.json?count=50[&cursor=]`, following `next_cursor` until it meets
   a message id it already holds, so a cold start pages through everything. Each
@@ -337,7 +403,8 @@ real click.
 
 - `inject/redirect.m` — injected dylib: NSURLSession/openURL/OAuth hooks, CloudKit stub,
   starts the in-process bridge. `inject/bridge.{m,h}` — in-process server + atproto client +
-  shapes. `inject/poc.m` — load-proof POC. `inject/test_hook.m` — deterministic unit test.
+  shapes. `inject/notifications.m` — the Notifications tab (Tweetbot's Activity view revived).
+  `inject/poc.m` — load-proof POC. `inject/test_hook.m` — deterministic unit test.
 - `bridge/{server,atproto,shapes}.mjs` — Node prototype of the bridge (reference; keep in
   sync with `bridge.m`).
 - `scripts/build-and-inject.sh` — the full pipeline. `scripts/dev.sh` — fast dylib reload
@@ -371,6 +438,11 @@ real click.
   ("Follows you", blocking, muting) and Retweeted by.
 - **DMs**: threads, send, delete-for-yourself, shared posts, read state synced both ways, and
   `can_dm` from the recipient's `allowIncoming` chat setting.
+- **Label badges**: labelers' labels after the author's name in timeline rows and quotes, with
+  the labeler's avatar, following the user's label settings.
+- **Notifications tab**: the Mentions tab shows Tweetbot's own Activity view: likes, reposts,
+  follows and quotes as collated rows ("X and 3 others followed you.") between mentions and
+  replies; rows open the post or the follower. Mentions page through older notifications.
 - **Dependency-free injection**: PTHCommon has ~5 KB header padding (the main binary has 16
   bytes), so `inject-framework.mjs` adds the `LC_LOAD_DYLIB` in place — no LIEF, no relocation.
   `DYLD_INSERT_LIBRARIES` is out (the sandboxed/signed binary is "restricted", dyld strips it).
@@ -382,10 +454,15 @@ real click.
 
 ## Still TODO
 
-- Media upload (posts and DMs), richer notifications. Search: `OR` queries (Bluesky can't),
-  and the UI still says "Search Twitter".
-- **Per-account persistence**: give the rest of `<tid>.accountd` a writable home (see the App
-  Group bullet), after making the bridge's post/actor registries survive relaunches.
+- Media upload (posts and DMs). Search: `OR` queries (Bluesky can't), and the UI still says
+  "Search Twitter".
+- **Notifications**: mark them seen on Bluesky (`app.bsky.notification.updateSeen`) when the tab
+  is read; `like-via-repost` / `repost-via-repost` are skipped; interactions only come from
+  the newest 500 notifications (older mentions page in, older likes don't); serve `blocks/ids`,
+  `mutes/users/ids`, `friendships/no_retweets/ids` now that `data.sql` asks for them.
+- **Per-account persistence**: give the rest of `<tid>.accountd` (drafts, filters, cursors) a
+  writable home (see the App Group bullet), after making the bridge's post/actor registries
+  survive relaunches.
 - **Sync the Node prototype**: lists + web-permalink helpers were added to `bridge.m` only; the
   `bridge/*.mjs` prototype lacks them. Mirror if you iterate there.
 

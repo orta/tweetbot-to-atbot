@@ -1,6 +1,9 @@
 // atproto.mjs — a tiny XRPC client for a single Bluesky/atproto account.
 // Uses app-password auth (com.atproto.server.createSession). No external deps.
 
+const APPVIEW = "did:web:api.bsky.app#bsky_appview";
+const BSKY_MODERATION = "did:plc:ar7c4by46qjdydhdevvrndac";
+
 export class AtpClient {
   constructor({ pds = "https://bsky.social", appView = "https://public.api.bsky.app" } = {}) {
     this.pds = pds.replace(/\/$/, "");
@@ -70,7 +73,49 @@ export class AtpClient {
   // must go through the account's PDS, which proxies to the AppView via the
   // atproto-proxy service header — the public AppView rejects them (AuthMissing).
   async view(nsid, { method = "GET", params, body } = {}) {
-    return this.#authed(this.pds, nsid, { method, params, body, proxy: "did:web:api.bsky.app#bsky_appview" });
+    await this.ensureLabelers();
+    return this.#authed(this.pds, nsid, { method, params, body, proxy: APPVIEW });
+  }
+
+  // Labeler subscriptions (labelersPref) + label settings (contentLabelPref). The AppView only
+  // returns labels from the labelers named in atproto-accept-labelers, so every view() sends
+  // them. The first read waits for them; afterwards they refresh every 10 minutes.
+  // `onLabelers(state)` hands them to shapes.mjs (setLabelerState), which picks the badges.
+  async ensureLabelers() {
+    if (this.labelers && Date.now() < this.labelers.nextLoad) return;
+    this._labelersLoading ??= this.#loadLabelers().finally(() => { this._labelersLoading = null; });
+    if (!this.labelers) await this._labelersLoading;
+  }
+
+  async #loadLabelers() {
+    try {
+      const prefs = await this.call("app.bsky.actor.getPreferences"); // served by the PDS itself
+      const dids = [], settings = {};
+      let adult = false;
+      for (const p of prefs.preferences || []) {
+        if (p.$type === "app.bsky.actor.defs#labelersPref") dids.push(...(p.labelers || []).map((l) => l.did).filter(Boolean));
+        else if (p.$type === "app.bsky.actor.defs#contentLabelPref" && p.label && p.visibility) settings[`${p.labelerDid || ""}|${p.label}`] = p.visibility;
+        else if (p.$type === "app.bsky.actor.defs#adultContentPref") adult = !!p.enabled;
+      }
+      const byDid = {};
+      if (dids.length) {
+        const r = await this.#authed(this.pds, "app.bsky.labeler.getServices", { method: "GET", params: { dids, detailed: "true" }, proxy: APPVIEW });
+        for (const v of r.views || []) {
+          if (!v.creator?.did) continue;
+          const defs = Object.fromEntries((v.policies?.labelValueDefinitions || []).map((d) => [d.identifier, d]));
+          // the labeler's avatar is the badge icon; the thumbnail size is plenty
+          byDid[v.creator.did] = { icon: (v.creator.avatar || "").replace("/img/avatar/", "/img/avatar_thumbnail/"), defs };
+        }
+      }
+      // The Bluesky app always includes Bluesky's own moderation service.
+      const accept = dids.includes(BSKY_MODERATION) ? dids : [`${BSKY_MODERATION};redact`, ...dids];
+      this.acceptLabelers = accept.join(", ");
+      this.labelers = { byDid, settings, adult, nextLoad: Date.now() + 600_000 };
+    } catch (e) {
+      console.warn(`[bridge] labelers: ${e.message}`);
+      this.labelers = { byDid: {}, settings: {}, adult: false, ...this.labelers, nextLoad: Date.now() + 60_000 };
+    }
+    this.onLabelers?.(this.labelers);
   }
 
   // Bluesky DMs (chat.bsky.*) also go through the PDS, proxied to the chat service. The
@@ -141,6 +186,7 @@ export class AtpClient {
     const headers = {};
     if (token) headers.authorization = `Bearer ${token}`;
     if (proxy) headers["atproto-proxy"] = proxy;
+    if (proxy === APPVIEW && this.acceptLabelers) headers["atproto-accept-labelers"] = this.acceptLabelers;
     if (body) headers["content-type"] = "application/json";
     const r = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
     const text = await r.text();

@@ -14,12 +14,12 @@ BUILD_NUMBER="${BUILD_NUMBER:-1}"        # CFBundleVersion
 APP="$DIST/Atbotify.app"
 rm -rf "$DIST"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-echo "==> 1. compile universal dylib (redirect.m + bridge.m)"
+echo "==> 1. compile universal dylib (redirect.m + bridge.m + notifications.m)"
 clang -dynamiclib -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 \
-  -framework Foundation \
+  -framework Foundation -framework AppKit \
   -install_name "@executable_path/../Frameworks/libtweetbot-atproto.dylib" \
   -o "$APP/Contents/Resources/libtweetbot-atproto.dylib" \
-  "$ROOT/inject/redirect.m" "$ROOT/inject/bridge.m"
+  "$ROOT/inject/redirect.m" "$ROOT/inject/bridge.m" "$ROOT/inject/notifications.m"
 
 echo "==> 2. compile the atbotify engine (universal)"
 swiftc -O -target arm64-apple-macos11  -o "$DIST/atbotify.arm64" "$ROOT/builder/atbotify.swift"

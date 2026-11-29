@@ -9,12 +9,13 @@
 //   BRIDGE_PDS           default https://bsky.social
 import http from "node:http";
 import { AtpClient } from "./atproto.mjs";
-import { userFromProfile, statusFromFeedItem, stableId, resolveActor, registerActor, resolvePostRef, cardForId, buildFacets, twitterList, findList, listViewName, numId, snowflakeId, keyHash, tidMs, isoMs, postId, dmEvent, dmEventId, dmOtherDid } from "./shapes.mjs";
+import { userFromProfile, statusFromFeedItem, stableId, resolveActor, registerActor, registerPost, resolvePostRef, cardForId, buildFacets, twitterList, findList, listViewName, numId, snowflakeId, keyHash, tidMs, isoMs, postId, dmEvent, dmEventId, dmOtherDid } from "./shapes.mjs";
 import fs from "node:fs";
-import { quotedPost, TWITTER_DATE, hlsMasterForTweetbot } from "./shapes.mjs";
+import { quotedPost, TWITTER_DATE, hlsMasterForTweetbot, setLabelerState } from "./shapes.mjs";
 
 const PORT = Number(process.env.BRIDGE_PORT || 8080);
 const atp = new AtpClient({ pds: process.env.BRIDGE_PDS || "https://bsky.social" });
+atp.onLabelers = setLabelerState;
 let ready = false;
 
 async function boot() {
@@ -218,14 +219,10 @@ const routes = [
     const actor = resolveActor(q.screen_name || q.user_id, atp.session.did);
     return pagedFeed(`author:${actor}`, q, false, viewFetch("app.bsky.feed.getAuthorFeed", { actor, limit: clampCount(q.count) }));
   }],
-  ["GET", /\/1\.1\/statuses\/mentions_timeline\.json/, async (q) => {
-    const r = await atp.view("app.bsky.notification.listNotifications", { params: { limit: clampCount(q.count) } });
-    // Notifications carry only the raw record (no embed views / counts): hydrate via
-    // getPosts for images, quotes and like/repost/reply counts.
-    const ns = (r.notifications || []).filter((n) => n.reason === "mention" || n.reason === "reply");
-    const hydrated = await atp.getPostsMap(ns.map((n) => n.uri).filter(Boolean)).catch(() => new Map());
-    return statusesInRange(ns.map((n) => statusFromFeedItem({ post: hydrated.get(n.uri) || { ...n, record: n.record, author: n.author, uri: n.uri, cid: n.cid } })), q);
-  }],
+  ["GET", /\/1\.1\/statuses\/mentions_timeline\.json/, (q) =>
+    pagedFeed("mentions", q, false, mentionsFetch(clampCount(q.count), q.since_id))],
+  // Likes / reposts / follows / quotes for the Notifications tab (see interactions()).
+  ["GET", /\/tweetbot\/3\/interactions\//, (q) => interactions(q)],
 
   // --- search. The detail view's reply lookup (_PTHTweetbotStatusReplySearchCursor):
   // q="to:<author> AND filter:replies", since_id = <post id> - 1; it keeps results whose
@@ -861,6 +858,102 @@ const likesFetch = (limit) => async (cursor) => {
     return typeof like === "string" && tidMs(rkeyOf(like)) ? { ...it, _id: postId(like) } : it;
   }) };
 };
+
+// Mentions (mentions_timeline, also the base of the Notifications tab) are the mention and
+// reply notifications. Likes and follows can fill whole pages of listNotifications, so one
+// pagedFeed page reads notification pages until it holds `want` posts, up to 5 pages, or
+// until it passes since_id's time (a refresh polls often: stop at what Tweetbot holds).
+// Notifications carry only the raw record (no embed views / counts): hydrate via getPosts.
+const mentionsFetch = (want, sinceId) => {
+  const sinceMs = /^\d+$/.test(sinceId || "") ? Number(BigInt(sinceId) >> 22n) + 1288834974657 : 0;
+  return async (cursor) => {
+    const notes = [];
+    let next = cursor;
+    for (let page = 0; page < 5; page++) {
+      let r;
+      try { r = await atp.view("app.bsky.notification.listNotifications", { params: { limit: 100, ...(next ? { cursor: next } : {}) } }); }
+      catch (e) { if (page === 0) throw e; break; }
+      let passedSince = false;
+      for (const n of r.notifications || []) {
+        const ms = isoMs(n.indexedAt);
+        if (sinceMs && ms && ms < sinceMs) passedSince = true;
+        if ((n.reason === "mention" || n.reason === "reply") && n.uri) notes.push(n);
+      }
+      next = r.cursor || null;
+      if (passedSince || !next || notes.length >= want) break;
+    }
+    const hydrated = await atp.getPostsMap(notes.map((n) => n.uri)).catch(() => new Map());
+    return {
+      feed: notes.map((n) => ({ post: hydrated.get(n.uri) || { record: n.record, author: n.author, uri: n.uri, cid: n.cid, indexedAt: n.indexedAt } })),
+      cursor: next,
+    };
+  };
+};
+
+// The Notifications tab (inject/notifications.m) is Tweetbot's own
+// PTHTweetbotCurrentUserNotificationsCursor: the mentions timeline merged with rows from the
+// account's `interactions` table (data.sql), which Tweetbot fills (at most every 150 s) from
+// GET push.tapbots.com/tweetbot/3/interactions/<account id>.json?since_tid=<our last since_tid>
+// and inserts as-is: { since_tid, interactions: [[created_at (unix s), action,
+// source_user_tid, source_status_tid, target_status_tid], …] }. Actions are ASCII: 'f' like,
+// 'r' retweet, 'F' follow, 'q' quote. Tweetbot hydrates the rows through users/lookup and
+// statuses/lookup, so every user and post named here is registered. data.sql outlives a
+// launch and the registries don't: the first answer of a launch ignores since_tid and
+// re-serves the recent window (insert-or-replace makes that harmless).
+let interactionsServed = false;
+const isPostUri = (u) => typeof u === "string" && u.includes("/app.bsky.feed.post/");
+function registerPostRefIfAbsent(ref) {
+  if (!isPostUri(ref?.uri) || resolvePostRef(postId(ref.uri))) return;
+  registerPost({ uri: ref.uri, cid: ref.cid || "" });
+}
+function interactionRow(n, ms) {
+  const did = n.author?.did, rec = n.record || {};
+  if (!did) return null;
+  let action, source = null, target = null;
+  if (n.reason === "like" || n.reason === "repost") {
+    if (!isPostUri(rec.subject?.uri)) return null; // e.g. a liked feed
+    registerPostRefIfAbsent(rec.subject);
+    action = n.reason === "like" ? "f" : "r";
+    target = postId(rec.subject.uri);
+  } else if (n.reason === "follow") {
+    action = "F";
+  } else if (n.reason === "quote") {
+    let quoted = rec.embed?.record;
+    if (quoted?.record) quoted = quoted.record; // recordWithMedia
+    if (!quoted?.uri || !n.uri) return null;
+    registerPostRefIfAbsent(quoted);
+    registerPost({ uri: n.uri, cid: n.cid || "", record: rec, indexedAt: n.indexedAt });
+    action = "q";
+    source = postId(n.uri); // post rkeys are TIDs, so this is the id registerPost used
+    target = postId(quoted.uri);
+  } else return null;
+  registerActor(did, n.author.handle);
+  return [Math.floor(ms / 1000), action.charCodeAt(0), numId(stableId(did)), source ? numId(source) : 0, target ? numId(target) : 0];
+}
+async function interactions(q) {
+  const since = interactionsServed && /^\d+$/.test(q.since_tid || "") ? Number(q.since_tid) : 0;
+  const rows = [];
+  let newest = since, cursor;
+  for (let page = 0; page < 5; page++) {
+    let r;
+    try { r = await atp.view("app.bsky.notification.listNotifications", { params: { limit: 100, ...(cursor ? { cursor } : {}) } }); }
+    catch (e) { if (page === 0) throw e; break; }
+    let reachedSince = false;
+    for (const n of r.notifications || []) {
+      const ms = isoMs(n.indexedAt);
+      if (!ms) continue;
+      if (since && ms <= since) { reachedSince = true; break; }
+      newest = Math.max(newest, ms);
+      const row = interactionRow(n, ms);
+      if (row) rows.push(row);
+    }
+    cursor = r.cursor;
+    if (reachedSince || !cursor) break;
+  }
+  interactionsServed = true;
+  console.log(`[bridge] interactions since ${since}: ${rows.length} rows`);
+  return { since_tid: newest, interactions: rows };
+}
 
 // Saved searches: Bluesky keeps none server-side, so they live locally (the app uses its
 // own defaults; the prototype a gitignored JSON file next to this one). Stored as

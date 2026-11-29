@@ -7,6 +7,7 @@
 // -dataTaskWithRequest:(completionHandler:) / -uploadTask... catches every call at
 // a single unambiguous choke point (the request is already fully built there).
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import "bridge.h"
@@ -324,6 +325,168 @@ static void installLinkCardHooks(void) {
     tblog(@"link card hooks: row=%d detail=%d", orig_rowQuoteClicked != NULL, orig_detailQuoteClicked != NULL);
 }
 
+// ---- Label badges ------------------------------------------------------------
+// Labelers' account labels (Puzzmo's "Puzzmonaut", …) drawn after the author's name as
+// pills with the labeler's avatar, like the Bluesky app's badges. bridge.m decides which
+// labels show (bridge_user_labels). The name line of a timeline row or a quote is a
+// PTHTweetbotUserNameLabel, an NSView with two NSTextFields: -_update fills them from
+// _user (name, @handle), and -layout frames the name to the full bounds and puts the
+// handle after the name's measured width + _spaceWidth. After the original -layout the
+// badge view takes the handle's spot and pushes the handle right. The handle is truncated
+// first, and badges that don't fit whole are dropped.
+
+@interface AtbotLabelBadgesView : NSView
+@property (nonatomic, copy) NSArray<NSDictionary *> *badges; // { name, icon, alert }
+@property (nonatomic) NSUInteger visibleCount;
+@property (nonatomic, strong) NSFont *font;
+@property (nonatomic, strong) NSColor *color;
+@end
+
+static NSMutableDictionary<NSString *, id> *gBadgeIcons; // icon URL -> NSImage, or NSNull while loading / failed
+static NSHashTable<NSView *> *gBadgeViews;               // redrawn when an icon arrives
+
+static NSImage *badgeIcon(NSString *url) { // main thread
+    if (!url.length) return nil;
+    if (!gBadgeIcons) gBadgeIcons = [NSMutableDictionary dictionary];
+    id hit = gBadgeIcons[url];
+    if (hit) return [hit isKindOfClass:NSImage.class] ? hit : nil;
+    gBadgeIcons[url] = NSNull.null;
+    NSURL *u = [NSURL URLWithString:url];
+    if (!u) return nil;
+    [[NSURLSession.sharedSession dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+        NSImage *img = data.length ? [[NSImage alloc] initWithData:data] : nil;
+        if (!img) { tblog(@"badge icon failed: %@ %@", url, error); return; }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gBadgeIcons[url] = img;
+            for (NSView *v in gBadgeViews) v.needsDisplay = YES;
+        });
+    }] resume];
+    return nil;
+}
+
+static const CGFloat kBadgeGap = 4, kBadgeInset = 2, kBadgeIconGap = 3, kBadgeTrail = 6;
+
+@implementation AtbotLabelBadgesView
+- (CGFloat)pillHeight { return ceil(self.font.ascender - self.font.descender) + 2; }
+- (CGFloat)widthOfBadge:(NSDictionary *)b {
+    CGFloat tw = ceil([b[@"name"] sizeWithAttributes:@{ NSFontAttributeName: self.font }].width);
+    return kBadgeInset + (self.pillHeight - 2 * kBadgeInset) + kBadgeIconGap + tw + kBadgeTrail;
+}
+// Keeps as many whole badges as fit in `available`; returns their width (0 for none).
+- (CGFloat)fitInWidth:(CGFloat)available {
+    CGFloat w = 0; NSUInteger n = 0;
+    for (NSDictionary *b in self.badges) {
+        CGFloat next = w + (n ? kBadgeGap : 0) + [self widthOfBadge:b];
+        if (next > available) break;
+        w = next; n++;
+    }
+    self.visibleCount = n;
+    return w;
+}
+- (void)drawRect:(NSRect)dirty {
+    CGFloat h = self.pillHeight, x = 0, y = floor((NSHeight(self.bounds) - h) / 2);
+    NSUInteger i = 0;
+    for (NSDictionary *b in self.badges) {
+        if (i++ >= self.visibleCount) break;
+        CGFloat w = [self widthOfBadge:b];
+        NSColor *tint = [b[@"alert"] boolValue] ? NSColor.systemRedColor : self.color;
+        [[tint colorWithAlphaComponent:0.14] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x, y, w, h) xRadius:h / 2 yRadius:h / 2] fill];
+        CGFloat d = h - 2 * kBadgeInset;
+        NSRect iconRect = NSMakeRect(x + kBadgeInset, y + kBadgeInset, d, d);
+        NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:iconRect];
+        NSImage *icon = badgeIcon(b[@"icon"]);
+        if (icon) {
+            [NSGraphicsContext saveGraphicsState];
+            [circle addClip];
+            [icon drawInRect:iconRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+            [NSGraphicsContext restoreGraphicsState];
+        } else {
+            [[tint colorWithAlphaComponent:0.3] setFill];
+            [circle fill];
+        }
+        NSDictionary *attrs = @{ NSFontAttributeName: self.font, NSForegroundColorAttributeName: tint };
+        CGFloat th = [b[@"name"] sizeWithAttributes:attrs].height;
+        [b[@"name"] drawAtPoint:NSMakePoint(NSMaxX(iconRect) + kBadgeIconGap, y + floor((h - th) / 2)) withAttributes:attrs];
+        x += w + kBadgeGap;
+    }
+}
+@end
+
+static Class gNameLabelClass;
+static IMP orig_nameLabelUpdate, orig_nameLabelLayout;
+static const void *kBadgeViewKey = &kBadgeViewKey;
+
+// A PTHTweetbotObject's numeric id (-tid) as a string; its return type is checked at runtime.
+static NSString *objectTIDString(id obj) {
+    SEL s = sel_registerName("tid");
+    Method m = obj ? class_getInstanceMethod(object_getClass(obj), s) : NULL;
+    if (!m) return nil;
+    char rt[8] = {0};
+    method_getReturnType(m, rt, sizeof rt);
+    if (rt[0] == '@') return [((id(*)(id, SEL))objc_msgSend)(obj, s) description];
+    if (rt[0] == 'q' || rt[0] == 'Q') return [NSString stringWithFormat:@"%lld", ((long long(*)(id, SEL))objc_msgSend)(obj, s)];
+    return nil;
+}
+
+static void my_nameLabelUpdate(NSView *self, SEL _cmd) {
+    ((void(*)(id, SEL))orig_nameLabelUpdate)(self, _cmd);
+    @try {
+        id user = ((id(*)(id, SEL))objc_msgSend)(self, sel_registerName("user"));
+        NSArray *badges = user ? bridge_user_labels(objectTIDString(user)) : nil;
+        AtbotLabelBadgesView *v = objc_getAssociatedObject(self, kBadgeViewKey);
+        if (!badges.count && !v) return;
+        if (!v) {
+            v = [[AtbotLabelBadgesView alloc] initWithFrame:NSZeroRect];
+            [self addSubview:v];
+            objc_setAssociatedObject(self, kBadgeViewKey, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (!gBadgeViews) gBadgeViews = [NSHashTable weakObjectsHashTable];
+            [gBadgeViews addObject:v];
+        }
+        v.badges = badges;
+        v.hidden = !badges.count;
+        v.needsDisplay = YES;
+        self.needsLayout = YES;
+    } @catch (__unused id e) {}
+}
+
+static void my_nameLabelLayout(NSView *self, SEL _cmd) {
+    ((void(*)(id, SEL))orig_nameLabelLayout)(self, _cmd);
+    AtbotLabelBadgesView *v = objc_getAssociatedObject(self, kBadgeViewKey);
+    if (!v || v.hidden) return;
+    @try {
+        Ivar secIvar = class_getInstanceVariable(gNameLabelClass, "_secondaryNameLabel");
+        Ivar spaceIvar = class_getInstanceVariable(gNameLabelClass, "_spaceWidth");
+        NSView *secondary = secIvar ? object_getIvar(self, secIvar) : nil;
+        if (!secondary || self.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) {
+            v.frame = NSZeroRect;
+            return;
+        }
+        CGFloat space = spaceIvar ? *(double *)((uint8_t *)(__bridge void *)self + ivar_getOffset(spaceIvar)) : 4;
+        NSFont *base = ((id(*)(id, SEL))objc_msgSend)(self, sel_registerName("secondaryNameFont"));
+        v.font = [NSFont systemFontOfSize:MAX(9, round((base ? base.pointSize : 13) * 0.85)) weight:NSFontWeightMedium];
+        v.color = ((id(*)(id, SEL))objc_msgSend)(self, sel_registerName("secondaryNameColor")) ?: NSColor.secondaryLabelColor;
+        NSRect b = self.bounds, sf = secondary.frame;
+        CGFloat start = NSMinX(sf); // the name's measured width + the space
+        CGFloat w = [v fitInWidth:NSMaxX(b) - start];
+        v.frame = NSMakeRect(start, NSMinY(b), w, NSHeight(b));
+        if (w > 0) {
+            sf.origin.x = start + w + space;
+            sf.size.width = MAX(0, NSMaxX(b) - sf.origin.x);
+            secondary.frame = sf;
+        }
+        v.needsDisplay = YES;
+    } @catch (__unused id e) {}
+}
+
+static void installLabelBadgeHooks(void) {
+    gNameLabelClass = objc_getClass("PTHTweetbotUserNameLabel");
+    if (!gNameLabelClass) return;
+    hookInstance(gNameLabelClass, sel_registerName("_update"), (IMP)my_nameLabelUpdate, &orig_nameLabelUpdate);
+    hookInstance(gNameLabelClass, sel_registerName("layout"), (IMP)my_nameLabelLayout, &orig_nameLabelLayout);
+    tblog(@"label badge hooks: update=%d layout=%d", orig_nameLabelUpdate != NULL, orig_nameLabelLayout != NULL);
+}
+
 // ---- Tab shortcuts from any window -------------------------------------------
 // View → Tabs (Timeline ⌘1 … Lists ⌘8) sends a nil-targeted -changeTab: (the item's tag
 // picks the tab). Only PTHTweetbotMainViewController implements it, so it's in the
@@ -397,22 +560,28 @@ static void installDMReadHook(void) {
     tblog(@"dm read hook installed");
 }
 
-// ---- A home for the DM database ------------------------------------------------
+// ---- A home for the account databases --------------------------------------------
 // Tweetbot keeps each account's databases in <App Group container>/Library/Application
 // Support/<account id>.accountd (+[PTHTweetbotAccount containerURL]). The App Group is
 // Tapbots' (~/Library/Group Containers/9JTH7AWHE6.com.tapbots.Tweetbot3Mac) and we strip
-// that entitlement to launch, so the sandbox can't write there: -[PTHTweetbotAccountMessages
-// initWithAccount:] can't open messages.sql, the store never finishes loading (_hasLoaded),
-// every refresh queues behind it, and the Messages tab spins forever. Give just that init
-// the same layout inside our own sandbox container. Everything else kept there (data.sql,
-// drafts, filters, the account list) still can't persist: widening this would restore
-// cached posts across launches, and the bridge's id registries are in-memory, so those
-// posts would stop resolving.
-static __thread BOOL tInMessagesInit = NO;
+// that entitlement to launch, so the sandbox can't write there. Two stores get the same
+// layout inside our own sandbox container, only while their init runs:
+//  * messages.sql (-[PTHTweetbotAccountMessages initWithAccount:]): without it the store
+//    never finishes loading (_hasLoaded), every refresh queues behind it, and the Messages
+//    tab spins forever.
+//  * data.sql (-[PTHTweetbotAccountData initWithAccount:]): the `interactions` table behind
+//    the Notifications tab and "Liked by" (notifications.m), plus the follower / friend /
+//    block / mute id lists its loaders keep. Interaction rows name post ids from earlier
+//    launches; the bridge re-serves its window on the first request of a launch so they
+//    resolve again (bridge.m interactionsResp).
+// Everything else kept there (drafts, filters, the account list, archived cursors) still
+// can't persist: widening this would restore cached posts across launches, and the
+// bridge's id registries are in-memory, so those posts would stop resolving.
+static __thread BOOL tInStoreInit = NO;
 static id (*orig_accountDirectory)(id, SEL);
 static id my_accountDirectory(id self, SEL _cmd) {
     id dir = orig_accountDirectory(self, _cmd);
-    if (!tInMessagesInit) return dir;
+    if (!tInStoreInit) return dir;
     NSFileManager *fm = [NSFileManager defaultManager];
     if ([dir isKindOfClass:NSString.class] && [fm isWritableFileAtPath:dir]) return dir;
     id tid = msg0(self, "tidValue");
@@ -424,21 +593,33 @@ static id my_accountDirectory(id self, SEL _cmd) {
 }
 static id (*orig_messagesInit)(id, SEL, id);
 static id my_messagesInit(id self, SEL _cmd, id account) {
-    tInMessagesInit = YES;
+    tInStoreInit = YES;
     tblog(@"messages store at %@", msg0(account, "accountDirectory"));
     id r = orig_messagesInit(self, _cmd, account);
-    tInMessagesInit = NO;
+    tInStoreInit = NO;
+    return r;
+}
+static id (*orig_accountDataInit)(id, SEL, id);
+static id my_accountDataInit(id self, SEL _cmd, id account) {
+    tInStoreInit = YES;
+    tblog(@"account data store at %@", msg0(account, "accountDirectory"));
+    id r = orig_accountDataInit(self, _cmd, account);
+    tInStoreInit = NO;
     return r;
 }
 
 static void installMessagesStoreFallback(void) {
     Class acct = objc_getClass("PTHTweetbotAccount"), msgs = objc_getClass("PTHTweetbotAccountMessages");
+    Class data = objc_getClass("PTHTweetbotAccountData");
     Method dir = acct ? class_getInstanceMethod(acct, sel_registerName("accountDirectory")) : NULL;
     Method init = msgs ? class_getInstanceMethod(msgs, sel_registerName("initWithAccount:")) : NULL;
-    if (!dir || !init) { tblog(@"messages store fallback: methods not found"); return; }
+    Method dataInit = data ? class_getInstanceMethod(data, sel_registerName("initWithAccount:")) : NULL;
+    if (!dir || !init) { tblog(@"account store fallback: methods not found"); return; }
     orig_accountDirectory = (id (*)(id, SEL))method_setImplementation(dir, (IMP)my_accountDirectory);
     orig_messagesInit = (id (*)(id, SEL, id))method_setImplementation(init, (IMP)my_messagesInit);
-    tblog(@"messages store fallback installed");
+    if (dataInit) orig_accountDataInit = (id (*)(id, SEL, id))method_setImplementation(dataInit, (IMP)my_accountDataInit);
+    else tblog(@"account store fallback: PTHTweetbotAccountData initWithAccount: not found");
+    tblog(@"account store fallback installed");
 }
 
 __attribute__((constructor))
@@ -488,6 +669,7 @@ static void tweetbot_atproto_init(void) {
         neutralizeCloudKit();
         installWebURLHooks();
         installLinkCardHooks();
+        installLabelBadgeHooks();
         installTabShortcutFallback();
         installDMReadHook();
         installMessagesStoreFallback();

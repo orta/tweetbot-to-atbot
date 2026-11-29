@@ -143,11 +143,47 @@ export const TWITTER_DATE = (iso) => {
   )}:${p(d.getUTCSeconds())} +0000 ${d.getUTCFullYear()}`;
 };
 
+// Labeler badges after the author's name (bridge.m "Labels"). A label shows, as in the
+// Bluesky app, when a subscribed labeler defines it with severity inform/alert and the
+// user's setting for it (contentLabelPref, else the definition's defaultSetting, else
+// "warn") isn't "ignore". State comes from AtpClient.ensureLabelers. The in-app badges are
+// drawn by redirect.m from bridge.m's registry; here they're only stashed on the user
+// (_atproto_labels), since Tweetbot drops unknown keys.
+let labelerState = { byDid: {}, settings: {}, adult: false };
+export function setLabelerState(state) { if (state) labelerState = state; }
+
+function labelName(def) {
+  const locales = def.locales || [];
+  const lang = (Intl.DateTimeFormat().resolvedOptions().locale || "en").split("-")[0];
+  const pick = [lang, "en"].map((want) => locales.find((l) => String(l.lang || "").split("-")[0] === want)).find(Boolean);
+  return (pick || locales[0])?.name || def.identifier;
+}
+
+export function badgesForLabels(labels) {
+  const { byDid, settings, adult } = labelerState;
+  const out = [], seen = new Set();
+  for (const l of Array.isArray(labels) ? labels : []) {
+    const labeler = byDid[l?.src];
+    if (!labeler || !l.val || l.val.startsWith("!") || l.neg) continue;
+    const def = labeler.defs[l.val];
+    if (def?.severity !== "inform" && def?.severity !== "alert") continue; // "none": no badge
+    let vis = settings[`${l.src}|${l.val}`] ?? settings[`|${l.val}`] ?? def.defaultSetting ?? "warn";
+    if (def.adultOnly && !adult) vis = "hide";
+    if (vis === "ignore") continue;
+    const name = labelName(def);
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push({ name, icon: labeler.icon, alert: def.severity === "alert" });
+  }
+  return out;
+}
+
 // atproto profile (app.bsky.actor.defs#profileView*) -> Twitter user object
 export function userFromProfile(p) {
   if (!p) return null;
   const id = stableId(p.did);
   registerActor(p.did, p.handle);
+  const badges = badgesForLabels(p.labels);
   return {
     id_str: id,
     id: Number(id),
@@ -172,6 +208,7 @@ export function userFromProfile(p) {
     // atproto-native handles, stashed so the bridge can map back later.
     _atproto_did: p.did,
     _atproto_handle: p.handle,
+    ...(badges.length ? { _atproto_labels: badges } : {}),
   };
 }
 

@@ -23,10 +23,10 @@ LOG="$HOME/Library/Containers/io.orta.atbot/Data/Library/Application Support/twe
 
 [ -d "$APP" ] || { echo "No build/atbot.app yet — run: bash scripts/build-and-inject.sh"; exit 1; }
 
-echo "==> recompile dylib (redirect.m + bridge.m)"
+echo "==> recompile dylib (redirect.m + bridge.m + notifications.m)"
 clang -dynamiclib -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 \
-  -framework Foundation -install_name "$INSTALL" -o "$DYLIB" \
-  "$ROOT/inject/redirect.m" "$ROOT/inject/bridge.m"
+  -framework Foundation -framework AppKit -install_name "$INSTALL" -o "$DYLIB" \
+  "$ROOT/inject/redirect.m" "$ROOT/inject/bridge.m" "$ROOT/inject/notifications.m"
 
 echo "==> quit, re-sign (inside-out), relaunch"
 pkill -f "MacOS/atbot" 2>/dev/null || true

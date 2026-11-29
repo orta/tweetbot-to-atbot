@@ -27,3 +27,8 @@ void bridge_dm_mark_read(long long otherUserTID, long long lastReadTID);
 // The external link behind a link card (an app.bsky.embed.external served as a synthetic
 // quoted status), by that status' id. nil when the id isn't a card.
 NSString *bridge_card_url(NSString *statusId);
+
+// The labeler badges to show after a user's name, by the numeric user id the bridge handed
+// out: [{ name: "Puzzmonaut", icon: <labeler avatar URL>, alert: BOOL }], or nil. Filled as
+// profiles are served (labels from the user's subscribed labelers they haven't ignored).
+NSArray<NSDictionary *> *bridge_user_labels(NSString *userId);

@@ -12,7 +12,7 @@ OUT="${TMPDIR:-/tmp}/tweetbot-atproto-test"
 mkdir -p "$OUT"
 LOG="$HOME/Library/Application Support/tweetbot-atproto.log"
 
-clang -dynamiclib -fobjc-arc -arch arm64 -framework Foundation \
+clang -dynamiclib -fobjc-arc -arch arm64 -framework Foundation -framework AppKit \
   -install_name @rpath/libtweetbot-atproto.dylib \
   -o "$OUT/libtweetbot-atproto.dylib" "$ROOT/inject/redirect.m"
 clang -fobjc-arc -arch arm64 -framework Foundation \

@@ -217,6 +217,10 @@ static BOOL atpEnsureSession(NSString **errOut) {
     }
 }
 
+static NSString *const kAppViewProxy = @"did:web:api.bsky.app#bsky_appview";
+static void ensureLabelers(void);
+static NSString *acceptLabelersHeader(void);
+
 // `proxy`: the atproto-proxy service the PDS forwards to (nil = the PDS itself).
 static id atpAuthed(NSString *method, NSString *nsid, NSDictionary *params, NSData *body, NSString *proxy, NSString **errOut) {
     if (!atpEnsureSession(errOut)) return nil;
@@ -224,6 +228,9 @@ static id atpAuthed(NSString *method, NSString *nsid, NSDictionary *params, NSDa
     NSMutableDictionary *h = [NSMutableDictionary dictionary];
     if (gAccessJwt) h[@"authorization"] = [@"Bearer " stringByAppendingString:gAccessJwt];
     if (proxy) h[@"atproto-proxy"] = proxy;
+    // The AppView only returns labels from the labelers named here (see Labels below).
+    NSString *accept = [proxy isEqualToString:kAppViewProxy] ? acceptLabelersHeader() : nil;
+    if (accept) h[@"atproto-accept-labelers"] = accept;
     if (body) h[@"content-type"] = @"application/json";
 
     NSInteger code = 0; NSString *err = nil;
@@ -237,7 +244,10 @@ static id atpAuthed(NSString *method, NSString *nsid, NSDictionary *params, NSDa
     if (code >= 400 || (!r && err)) { if (errOut) *errOut = err ?: [NSString stringWithFormat:@"%@ %ld", nsid, (long)code]; return nil; }
     return r;
 }
-static id atpView(NSString *nsid, NSDictionary *params, NSString **errOut) { return atpAuthed(@"GET", nsid, params, nil, @"did:web:api.bsky.app#bsky_appview", errOut); }
+static id atpView(NSString *nsid, NSDictionary *params, NSString **errOut) {
+    ensureLabelers();
+    return atpAuthed(@"GET", nsid, params, nil, kAppViewProxy, errOut);
+}
 static id atpCall(NSString *method, NSString *nsid, NSDictionary *params, NSData *body, NSString **errOut) { return atpAuthed(method, nsid, params, body, nil, errOut); }
 // Bluesky DMs (chat.bsky.*): the PDS forwards to the chat service. The app password must
 // have been created with "Allow access to your direct messages".
@@ -336,6 +346,155 @@ static NSArray *buildFacets(NSString *text) {
 static NSDictionary *resolvePostRef(NSString *statusId) {
     if (!statusId) return nil;
     @synchronized ([NSMutableDictionary class]) { return gPostRegistry[statusId]; }
+}
+
+#pragma mark - Labels (labeler badges after the author's name)
+
+// Labelers (moderation services the user subscribes to) put labels on accounts, e.g.
+// Puzzmo's "member" = "Puzzmonaut". The AppView only returns labels from the labelers named
+// in the request's atproto-accept-labelers header, so every AppView read names the user's
+// subscriptions (labelersPref). A label is shown as a badge, as in the Bluesky app, when a
+// subscribed labeler defines it with severity inform/alert and the user's setting for it
+// (contentLabelPref, else the definition's defaultSetting, else "warn") isn't "ignore".
+// userFromProfile records each user's badges under the numeric id Tweetbot knows them by;
+// redirect.m draws them after the name (bridge_user_labels).
+static NSString *const kBskyModeration = @"did:plc:ar7c4by46qjdydhdevvrndac";
+static NSDictionary *gLabelers;        // labeler did -> { icon, defs: { val -> labelValueDefinition } }
+static NSDictionary *gLabelSettings;   // "<labeler did>|<val>" (or "|<val>": any labeler) -> visibility
+static BOOL gAdultContent;
+static NSString *gAcceptLabelers;      // the atproto-accept-labelers header value
+static NSDate *gLabelersNextLoad;
+static BOOL gLabelersLoading;
+static NSMutableDictionary<NSString *, NSArray *> *gUserBadges; // user id -> [{ name, icon, alert }]
+static NSObject *labelLock(void) {
+    static NSObject *lock; static dispatch_once_t once; dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+static NSString *acceptLabelersHeader(void) { @synchronized (labelLock()) { return gAcceptLabelers; } }
+
+static NSArray *jsonArray(id obj, NSString *key) {
+    id v = [obj isKindOfClass:NSDictionary.class] ? obj[key] : nil;
+    return [v isKindOfClass:NSArray.class] ? v : @[];
+}
+
+// A labelValueDefinition's name in the user's language (else English, else the first).
+static NSString *labelName(NSDictionary *def) {
+    NSArray *locales = jsonArray(def, @"locales");
+    NSString *lang = [NSLocale.preferredLanguages.firstObject componentsSeparatedByString:@"-"].firstObject ?: @"en";
+    NSDictionary *pick = nil;
+    for (NSString *want in @[lang, @"en"]) {
+        for (NSDictionary *l in locales) if ([[jsonString(l, @"lang") componentsSeparatedByString:@"-"].firstObject isEqual:want]) { pick = l; break; }
+        if (pick) break;
+    }
+    NSString *name = jsonString(pick ?: locales.firstObject, @"name");
+    return name.length ? name : jsonString(def, @"identifier");
+}
+
+static void loadLabelers(void) {
+    NSString *err = nil;
+    id prefs = atpCall(@"GET", @"app.bsky.actor.getPreferences", nil, nil, &err); // served by the PDS itself
+    if (![prefs isKindOfClass:NSDictionary.class]) {
+        tblog(@"[labels] getPreferences failed: %@", err);
+        @synchronized (labelLock()) { gLabelersNextLoad = [NSDate dateWithTimeIntervalSinceNow:60]; }
+        return;
+    }
+    NSMutableArray<NSString *> *dids = [NSMutableArray array];
+    NSMutableDictionary *settings = [NSMutableDictionary dictionary];
+    BOOL adult = NO;
+    for (NSDictionary *p in jsonArray(prefs, @"preferences")) {
+        NSString *t = jsonString(p, @"$type");
+        if ([t isEqual:@"app.bsky.actor.defs#labelersPref"]) {
+            for (NSDictionary *l in jsonArray(p, @"labelers")) if (jsonString(l, @"did")) [dids addObject:l[@"did"]];
+        } else if ([t isEqual:@"app.bsky.actor.defs#contentLabelPref"]) {
+            NSString *label = jsonString(p, @"label"), *vis = jsonString(p, @"visibility");
+            if (label && vis) settings[[NSString stringWithFormat:@"%@|%@", jsonString(p, @"labelerDid") ?: @"", label]] = vis;
+        } else if ([t isEqual:@"app.bsky.actor.defs#adultContentPref"]) adult = [p[@"enabled"] boolValue];
+    }
+    NSMutableDictionary *labelers = [NSMutableDictionary dictionary];
+    if (dids.count) {
+        id r = atpAuthed(@"GET", @"app.bsky.labeler.getServices", @{ @"dids": dids, @"detailed": @"true" }, nil, kAppViewProxy, &err);
+        if (!r) tblog(@"[labels] getServices failed: %@", err);
+        for (NSDictionary *v in jsonArray(r, @"views")) {
+            NSString *did = jsonString(v[@"creator"], @"did");
+            if (!did) continue;
+            NSMutableDictionary *defs = [NSMutableDictionary dictionary];
+            for (NSDictionary *d in jsonArray(v[@"policies"], @"labelValueDefinitions"))
+                if (jsonString(d, @"identifier")) defs[d[@"identifier"]] = d;
+            // the labeler's avatar is the badge icon; the thumbnail size is plenty
+            NSString *avatar = [jsonString(v[@"creator"], @"avatar") ?: @"" stringByReplacingOccurrencesOfString:@"/img/avatar/" withString:@"/img/avatar_thumbnail/"];
+            labelers[did] = @{ @"icon": avatar, @"defs": defs };
+        }
+    }
+    // The Bluesky app always includes Bluesky's own moderation service.
+    NSMutableArray *accept = [dids mutableCopy];
+    if (![dids containsObject:kBskyModeration]) [accept insertObject:[kBskyModeration stringByAppendingString:@";redact"] atIndex:0];
+    @synchronized (labelLock()) {
+        gLabelers = labelers; gLabelSettings = settings; gAdultContent = adult;
+        gAcceptLabelers = [accept componentsJoinedByString:@", "];
+        gLabelersNextLoad = [NSDate dateWithTimeIntervalSinceNow:600]; // settings change in the Bluesky app
+    }
+    tblog(@"[labels] %lu labeler subscriptions, %lu label settings", (unsigned long)dids.count, (unsigned long)settings.count);
+}
+
+// Before an AppView read: the first one waits for the labelers (so the first timeline
+// already has its labels); later ones refresh them in the background when due.
+static void ensureLabelers(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ loadLabelers(); });
+    BOOL due;
+    @synchronized (labelLock()) {
+        due = !gLabelersLoading && gLabelersNextLoad && gLabelersNextLoad.timeIntervalSinceNow < 0;
+        if (due) gLabelersLoading = YES;
+    }
+    if (due) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        loadLabelers();
+        @synchronized (labelLock()) { gLabelersLoading = NO; }
+    });
+}
+
+// A profile view's labels -> the badges to show. *relevant: whether any label came from a
+// subscribed labeler, i.e. the response was labelled for this user (chat views aren't).
+static NSArray *badgesForLabels(NSArray *labels, BOOL *relevant) {
+    NSDictionary *labelers, *settings; BOOL adult;
+    @synchronized (labelLock()) { labelers = gLabelers; settings = gLabelSettings; adult = gAdultContent; }
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSDictionary *l in labels) {
+        NSString *src = jsonString(l, @"src"), *val = jsonString(l, @"val");
+        NSDictionary *labeler = src ? labelers[src] : nil;
+        if (!labeler || !val.length || [val hasPrefix:@"!"] || [l[@"neg"] boolValue]) continue;
+        *relevant = YES;
+        NSDictionary *def = labeler[@"defs"][val];
+        NSString *severity = jsonString(def, @"severity");
+        BOOL alert = [severity isEqual:@"alert"];
+        if (!alert && ![severity isEqual:@"inform"]) continue; // severity "none": no badge
+        NSString *vis = settings[[NSString stringWithFormat:@"%@|%@", src, val]]
+                     ?: settings[[@"|" stringByAppendingString:val]]
+                     ?: jsonString(def, @"defaultSetting") ?: @"warn";
+        if ([def[@"adultOnly"] boolValue] && !adult) vis = @"hide";
+        if ([vis isEqual:@"ignore"]) continue;
+        NSString *name = labelName(def);
+        if (!name.length || [seen containsObject:name]) continue;
+        [seen addObject:name];
+        [out addObject:@{ @"name": name, @"icon": labeler[@"icon"] ?: @"", @"alert": @(alert) }];
+    }
+    return out;
+}
+
+static void recordUserBadges(NSString *userId, id labels) {
+    if (![labels isKindOfClass:NSArray.class] || ![labels count]) return;
+    BOOL relevant = NO;
+    NSArray *badges = badgesForLabels(labels, &relevant);
+    if (!relevant) return;
+    @synchronized (labelLock()) {
+        if (!gUserBadges) gUserBadges = [NSMutableDictionary dictionary];
+        if (badges.count) gUserBadges[userId] = badges; else [gUserBadges removeObjectForKey:userId];
+    }
+}
+
+NSArray<NSDictionary *> *bridge_user_labels(NSString *userId) {
+    if (!userId.length) return nil;
+    @synchronized (labelLock()) { return gUserBadges[userId]; }
 }
 
 #pragma mark - Shapes (atproto -> Twitter JSON)
@@ -521,6 +680,7 @@ static NSDictionary *userFromProfile(NSDictionary *p) {
     NSString *handle = p[@"handle"] ?: @"";
     registerActor(did, handle);
     NSString *id_ = stableId(did);
+    recordUserBadges(id_, p[@"labels"]);
     NSString *avatar = p[@"avatar"] ?: @"";
     return @{
         @"id_str": id_, @"id": numId(id_),
@@ -1752,6 +1912,46 @@ static FeedFetch likesFetch(NSInteger limit) {
     };
 }
 
+// Mentions (mentions_timeline, also the base of the Notifications tab) are the mention and
+// reply notifications. Likes and follows can fill whole pages of listNotifications, so one
+// pagedFeed page reads notification pages until it holds `want` posts, up to 5 pages, or
+// until it passes `sinceId`'s time (a refresh polls often: stop at what Tweetbot holds).
+// Notifications carry only the raw record (no embed views / counts): hydrate via getPosts.
+static FeedFetch mentionsFetch(NSInteger want, long long sinceId) {
+    long long sinceMs = sinceId > 0 ? (sinceId >> 22) + kTwitterEpochMs : 0;
+    return ^NSDictionary *(NSString *cursor, NSString **errOut) {
+        NSMutableArray *notes = [NSMutableArray array], *uris = [NSMutableArray array];
+        NSString *next = cursor;
+        for (int page = 0; page < 5; page++) {
+            NSMutableDictionary *params = [@{ @"limit": @100 } mutableCopy];
+            if (next) params[@"cursor"] = next;
+            NSString *err = nil; id r = atpView(@"app.bsky.notification.listNotifications", params, &err);
+            if (![r isKindOfClass:NSDictionary.class]) {
+                if (!page) { if (errOut) *errOut = err; return nil; }
+                break;
+            }
+            BOOL passedSince = NO;
+            for (NSDictionary *n in jsonArray(r, @"notifications")) {
+                long long ms = isoMs(n[@"indexedAt"]);
+                if (sinceMs && ms && ms < sinceMs) passedSince = YES;
+                NSString *reason = jsonString(n, @"reason");
+                if (!([reason isEqual:@"mention"] || [reason isEqual:@"reply"]) || !jsonString(n, @"uri")) continue;
+                [notes addObject:n]; [uris addObject:n[@"uri"]];
+            }
+            next = jsonString(r, @"cursor");
+            if (passedSince || !next.length || (NSInteger)notes.count >= want) break;
+        }
+        NSDictionary *hydrated = atpGetPostsMap(uris);
+        NSMutableArray *feed = [NSMutableArray array];
+        for (NSDictionary *n in notes) {
+            NSDictionary *post = hydrated[n[@"uri"]] ?: @{ @"record": n[@"record"] ?: @{}, @"author": n[@"author"] ?: @{}, @"uri": n[@"uri"],
+                                                         @"cid": n[@"cid"] ?: @"", @"indexedAt": n[@"indexedAt"] ?: @"" };
+            [feed addObject:@{ @"post": post }];
+        }
+        return next.length ? @{ @"feed": feed, @"cursor": next } : @{ @"feed": feed };
+    };
+}
+
 #pragma mark - Direct messages (chat.bsky.convo.*)
 
 // Tweetbot speaks Twitter's DM events API (PTHTweetbotAccountMessages). It polls
@@ -2259,6 +2459,98 @@ static BridgeResp dmSend(NSData *body) {
     return jsonResp(@{ @"event": dmEvent(convo, sent) });
 }
 
+#pragma mark - Notifications (Tweetbot's old Activity data)
+
+// The Notifications tab (notifications.m) is Tweetbot's own PTHTweetbotCurrentUserNotificationsCursor:
+// the mentions timeline merged with rows from the account's `interactions` table (data.sql).
+// -[PTHTweetbotAccountDataInteractionsLoader _updateFromServerIfNeeded:] fills that table, at
+// most every 150 s, from GET push.tapbots.com/tweetbot/3/interactions/<account id>.json
+// ?since_tid=<our last since_tid> and inserts the answer as-is ("insert or replace"):
+//   { since_tid, interactions: [[created_at (unix s), action, source_user_tid,
+//                                source_status_tid, target_status_tid], …] }
+// Actions are ASCII: 'f' like, 'r' retweet, 'F' follow, 'q' quote ('m' / 'R' too, but the
+// list takes mentions and replies from the timeline). A like or retweet has no source
+// status, and a follow has no statuses at all. Tweetbot then hydrates every row through
+// users/lookup and statuses/lookup, so each user and post named here is registered.
+// data.sql outlives a launch and our registries don't: the first answer of a launch
+// ignores since_tid and re-serves the recent window (insert-or-replace makes that harmless).
+static BOOL gInteractionsServed;   // answered once this launch
+static NSObject *interactionsLock(void) {
+    static NSObject *lock; static dispatch_once_t once; dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+static const NSUInteger kInteractionPages = 5; // × 100 notifications
+
+// A post's strong-ref, unless the registry already has it (a full registerPost wins).
+static void registerPostRefIfAbsent(NSDictionary *ref) {
+    NSString *uri = jsonString(ref, @"uri");
+    if (![uri containsString:@"/app.bsky.feed.post/"] || resolvePostRef(postId(uri))) return;
+    registerPostId(postId(uri), @{ @"uri": uri, @"cid": jsonString(ref, @"cid") ?: @"" }, nil);
+}
+
+// One notification -> an interactions row, or nil for reasons Tweetbot has no action for.
+static NSArray *interactionRow(NSDictionary *n, long long ms) {
+    NSString *reason = jsonString(n, @"reason");
+    NSDictionary *author = [n[@"author"] isKindOfClass:NSDictionary.class] ? n[@"author"] : nil;
+    NSDictionary *rec = [n[@"record"] isKindOfClass:NSDictionary.class] ? n[@"record"] : @{};
+    NSString *did = jsonString(author, @"did");
+    if (!did.length) return nil;
+    unichar action; NSString *source = nil, *target = nil;
+    if ([reason isEqual:@"like"] || [reason isEqual:@"repost"]) {
+        NSDictionary *subject = [rec[@"subject"] isKindOfClass:NSDictionary.class] ? rec[@"subject"] : nil;
+        if (![jsonString(subject, @"uri") containsString:@"/app.bsky.feed.post/"]) return nil; // e.g. a liked feed
+        registerPostRefIfAbsent(subject);
+        action = [reason isEqual:@"like"] ? 'f' : 'r';
+        target = postId(subject[@"uri"]);
+    } else if ([reason isEqual:@"follow"]) {
+        action = 'F';
+    } else if ([reason isEqual:@"quote"]) {
+        NSDictionary *embed = [rec[@"embed"] isKindOfClass:NSDictionary.class] ? rec[@"embed"] : nil;
+        NSDictionary *quoted = [embed[@"record"] isKindOfClass:NSDictionary.class] ? embed[@"record"] : nil;
+        if ([quoted[@"record"] isKindOfClass:NSDictionary.class]) quoted = quoted[@"record"]; // recordWithMedia
+        if (!jsonString(quoted, @"uri") || !jsonString(n, @"uri")) return nil;
+        registerPostRefIfAbsent(quoted);
+        NSDictionary *quote = @{ @"uri": n[@"uri"], @"cid": jsonString(n, @"cid") ?: @"", @"record": rec, @"indexedAt": jsonString(n, @"indexedAt") ?: @"" };
+        registerPost(quote);
+        action = 'q';
+        source = postIdForPost(quote);
+        target = postId(quoted[@"uri"]);
+    } else return nil;
+    registerActor(did, jsonString(author, @"handle"));
+    return @[ @(ms / 1000), @(action), numId(stableId(did)), source ? numId(source) : @0, target ? numId(target) : @0 ];
+}
+
+static BridgeResp interactionsResp(NSDictionary *query) {
+    long long since = 0;
+    @synchronized (interactionsLock()) { if (gInteractionsServed) since = [query[@"since_tid"] longLongValue]; }
+    NSMutableArray *rows = [NSMutableArray array];
+    long long newest = since;
+    NSString *cursor = nil;
+    for (NSUInteger page = 0; page < kInteractionPages; page++) {
+        NSMutableDictionary *params = [@{ @"limit": @100 } mutableCopy];
+        if (cursor) params[@"cursor"] = cursor;
+        NSString *err = nil; id r = atpView(@"app.bsky.notification.listNotifications", params, &err);
+        if (![r isKindOfClass:NSDictionary.class]) {
+            if (!page) return errResp(err);
+            break;
+        }
+        BOOL reachedSince = NO;
+        for (NSDictionary *n in jsonArray(r, @"notifications")) {
+            long long ms = isoMs(n[@"indexedAt"]);
+            if (!ms) continue;
+            if (since && ms <= since) { reachedSince = YES; break; }
+            newest = MAX(newest, ms);
+            NSArray *row = interactionRow(n, ms);
+            if (row) [rows addObject:row];
+        }
+        cursor = jsonString(r, @"cursor");
+        if (reachedSince || !cursor.length) break;
+    }
+    @synchronized (interactionsLock()) { gInteractionsServed = YES; }
+    tblog(@"[bridge] interactions since %lld: %lu rows", since, (unsigned long)rows.count);
+    return jsonResp(@{ @"since_tid": @(newest), @"interactions": rows });
+}
+
 static BridgeResp routeRequest(NSString *method, NSString *path, NSDictionary *query, NSData *body) {
     BOOL proxy = [path containsString:@"/tweetbot/"];
     // Merge form-encoded POST params into the query dict so handlers see them uniformly.
@@ -2418,23 +2710,14 @@ static BridgeResp routeRequest(NSString *method, NSString *path, NSDictionary *q
         return jsonResp(out);
     }
     if ([path containsString:@"/statuses/mentions_timeline"]) {
-        NSString *err = nil; id r = atpView(@"app.bsky.notification.listNotifications", @{ @"limit": @(clampCount(query[@"count"])) }, &err);
-        if (!r) return errResp(err);
-        NSMutableArray *out = [NSMutableArray array];
-        // Notifications carry only the raw record (no embed views / counts), so hydrate
-        // them via getPosts for images, quotes and like/repost/reply counts.
-        NSMutableArray *uris = [NSMutableArray array];
-        for (NSDictionary *n in (r[@"notifications"] ?: @[]))
-            if (([n[@"reason"] isEqual:@"mention"] || [n[@"reason"] isEqual:@"reply"]) && n[@"uri"]) [uris addObject:n[@"uri"]];
-        NSDictionary *hydrated = atpGetPostsMap(uris);
-        for (NSDictionary *n in (r[@"notifications"] ?: @[])) {
-            NSString *reason = n[@"reason"];
-            if (![reason isEqual:@"mention"] && ![reason isEqual:@"reply"]) continue;
-            NSDictionary *hp = n[@"uri"] ? hydrated[n[@"uri"]] : nil;
-            if (hp) { [out addObject:statusFromFeedItem(@{ @"post": hp })]; continue; }
-            [out addObject:statusFromFeedItem(@{ @"post": @{ @"record": n[@"record"] ?: @{}, @"author": n[@"author"] ?: @{}, @"uri": n[@"uri"] ?: @"", @"cid": n[@"cid"] ?: @"", @"indexedAt": n[@"indexedAt"] ?: @"" } })];
-        }
-        return jsonResp(statusesInRange(out, query));
+        NSString *err = nil;
+        NSArray *out = pagedFeed(@"mentions", query, NO, mentionsFetch(clampCount(query[@"count"]), queryId(query[@"since_id"])), &err);
+        if (!out) return errResp(err);
+        return jsonResp(out);
+    }
+    // Likes / reposts / follows / quotes for the Notifications tab (see interactionsResp).
+    if ([method isEqual:@"GET"] && [path containsString:@"/tweetbot/3/interactions/"]) {
+        return interactionsResp(query);
     }
     // ---- search ----
     if ([path containsString:@"/search/tweets"]) {
