@@ -158,10 +158,27 @@ real click.
   handle back to a DID (unknown all-numeric → the signed-in user).
 - **Entity rendering**: give every facet real `indices` (convert atproto UTF-8 byteStart/End →
   Unicode **code points**, Twitter's unit — NOT UTF-16: one emoji before an entity shifts it
-  past the end of the text and Tweetbot drops it, showing the raw t.co and no image), set
-  `display_text_range` (also code points) to hide a synthetic trailing media URL, clean
+  past the end of the text and Tweetbot drops it, showing the raw t.co and no image), clean
   `display_url`, resolve `@handle` mentions, and put photos in `extended_entities.media` — or
-  Tweetbot jams the link/`pic.bsky` text into the start of the post.
+  Tweetbot jams the link/`pic.bsky` text into the start of the post. The bridge also sends
+  `display_text_range`, but 3.5.8 never reads it (no binary contains the string, nor
+  `in_reply_to_screen_name`): the trailing media URL disappears through the media entity.
+- **Reply context ("To @parent")**: a timeline row has no "replying to" line;
+  `PTHTweetbotStatus` keeps only `replyStatusTID` / `replyUserTID`. Twitter put `@parent ` in
+  `full_text`, so the bridge does too (`replyTarget` → `renderPost`'s `replyTo`, plus a
+  `user_mentions` entity at 0 and every other index shifted). It skips self-replies (threads),
+  texts that already start with that `@handle`, and parents it can't name. The handle comes
+  from a DID→handle map filled by `registerActor`: feed items carry `reply.parent.author`,
+  threads the parent node, and bare post views (search, `getPosts`, quotes) get a
+  `getProfiles` lookup for unknown parent DIDs (`learnReplyParentHandles`). redirect.m
+  (`installReplyPrefixHooks`) turns it into chrome: `-[PTHTweetbotStatus attributedText:]`
+  (Model) tags a leading mention (`pth_entity` = `PTHTweetbotEntityAttributeName`, entity
+  `type` 3) of `replyUserTID`, and after `-[PTHTweetbotEntityTextField newDisplayText]` (which
+  paints body/link/mention colours over everything) the display copy becomes a grey `To
+  @parent` line (the appearance's `hashtagColor` = `base.txt.tertiary`, the @handle/time grey),
+  then U+2028, then the post. Row heights and click hit-testing both lay out
+  `attributedStringValue` (the display copy), so the extra line is measured and the handle
+  stays clickable. The status text, compose's "Replying to" list and Copy keep `@parent `.
 - **Media URLs**: Tweetbot never loads `media_url_https` verbatim —
   `+[PTHTweetbotMedium twitterMediumURLFromString:sizeName:]` (called from
   `mediumWithEntity:dictionary:` for the main URL and every `sizes` key) turns `x.jpg` into
@@ -454,6 +471,8 @@ real click.
   `can_dm` from the recipient's `allowIncoming` chat setting.
 - **Label badges**: labelers' labels after the author's name in timeline rows and quotes, with
   the labeler's avatar, following the user's label settings.
+- **Reply context**: replies to someone else show a grey "To @handle" line above the post,
+  in timeline rows and the detail view.
 - **Author stats**: the post detail header shows the author's followers · following and posts
   top right, and gives way to a long name or the "Follows you" pill.
 - **Notifications tab**: the Mentions tab shows Tweetbot's own Activity view: likes, reposts,

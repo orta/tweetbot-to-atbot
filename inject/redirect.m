@@ -10,6 +10,7 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <dlfcn.h>
 #import "bridge.h"
 
 static int kBridgePort = 8080;
@@ -323,6 +324,106 @@ static void installLinkCardHooks(void) {
     if (row) hookInstance(row, sel_registerName("_quoteClicked:"), (IMP)my_rowQuoteClicked, &orig_rowQuoteClicked);
     if (detail) hookInstance(detail, sel_registerName("_quoteClicked:"), (IMP)my_detailQuoteClicked, &orig_detailQuoteClicked);
     tblog(@"link card hooks: row=%d detail=%d", orig_rowQuoteClicked != NULL, orig_detailQuoteClicked != NULL);
+}
+
+// ---- Reply prefix --------------------------------------------------------------
+// bridge.m starts a reply's text with "@parent " (Tweetbot has no "replying to" line in
+// a row; Twitter put that mention in the text). Show it as chrome instead: a grey
+// "To @parent" line above the post. The grey is the field's hashtag colour:
+// status_view.hashtag, .secondary_name (the @handle) and .time are all base.txt.tertiary.
+// -[PTHTweetbotStatus attributedText:] (Model; -attributedText calls it too) tags the
+// leading mention of the replied-to user. -[PTHTweetbotEntityTextField newDisplayText]
+// paints the body/link/mention colours over the whole string; after it, the tagged
+// mention is recoloured, "To " goes in front and the space after it becomes a line break.
+// That only changes the display copy: the status text, its entities (the compose
+// window's "Replying to" list) and Copy keep "@parent ". Clicks hit-test the displayed
+// string's pth_entity attributes (link text is already swapped for display_url there),
+// so the handle still opens the profile.
+static NSString *const kReplyPrefixAttr = @"atbot_reply_prefix";
+static IMP orig_statusAttributedText, orig_entityNewDisplayText;
+
+static NSString *entityAttrName(void) {
+    static NSString *name; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString * __unsafe_unretained *p = (NSString * __unsafe_unretained *)dlsym(RTLD_DEFAULT, "PTHTweetbotEntityAttributeName");
+        name = p && *p ? *p : @"pth_entity";
+    });
+    return name;
+}
+static long long msgLL(id o, const char *sel) {
+    SEL s = sel_registerName(sel);
+    return [o respondsToSelector:s] ? ((long long(*)(id, SEL))objc_msgSend)(o, s) : 0;
+}
+static id msgId(id o, const char *sel) {
+    SEL s = sel_registerName(sel);
+    return [o respondsToSelector:s] ? ((id(*)(id, SEL))objc_msgSend)(o, s) : nil;
+}
+
+static id my_statusAttributedText(id self, SEL _cmd, BOOL withPlace) {
+    id s = ((id(*)(id, SEL, BOOL))orig_statusAttributedText)(self, _cmd, withPlace);
+    @try {
+        long long replyUser = msgLL(self, "replyUserTID");
+        if (!replyUser || replyUser == msgLL(self, "userTID")) return s;
+        if (![s isKindOfClass:NSAttributedString.class] || ![(NSAttributedString *)s length]) return s;
+        NSRange r = { 0, 0 };
+        id ent = [(NSAttributedString *)s attribute:entityAttrName() atIndex:0 effectiveRange:&r];
+        // type 3 = user mention
+        if (!ent || r.location != 0 || msgLL(ent, "type") != 3 || msgLL(ent, "userTID") != replyUser) return s;
+        NSMutableAttributedString *m = [s isKindOfClass:NSMutableAttributedString.class] ? s : [s mutableCopy];
+        [m addAttribute:kReplyPrefixAttr value:@YES range:r];
+        return m;
+    } @catch (__unused id e) {}
+    return s;
+}
+
+// "@parent Text" -> "To @parent" U+2028 "Text", "To @parent" grey. U+2028 (line
+// separator) breaks the line inside the paragraph, so Tweetbot's paragraph spacing
+// doesn't open a gap under it.
+static NSMutableAttributedString *replyToLine(id field, NSAttributedString *a) {
+    NSRange r = { 0, 0 };
+    if (![a attribute:kReplyPrefixAttr atIndex:0 effectiveRange:&r] || !r.length) return nil;
+    id ap = msgId(field, "colorAppearance");
+    id selected = msgId(field, "selectedEntity");
+    BOOL hl = selected && selected == [a attribute:entityAttrName() atIndex:0 effectiveRange:NULL];
+    NSColor *c = msgId(ap, hl ? "hashtagHighlightedColor" : "hashtagColor") ?: msgId(ap, "hashtagColor");
+    if (![c isKindOfClass:NSColor.class]) c = NSColor.tertiaryLabelColor;
+
+    NSMutableAttributedString *m = [a isKindOfClass:NSMutableAttributedString.class] ? (NSMutableAttributedString *)a : [a mutableCopy];
+    [m addAttribute:NSForegroundColorAttributeName value:c range:r];
+    // "To " and the break take the body's attributes (the text after the mention), minus
+    // the entity, so only the handle is clickable.
+    NSUInteger end = NSMaxRange(r), len = m.length;
+    NSMutableDictionary *attrs = [[m attributesAtIndex:(end < len ? end : 0) effectiveRange:NULL] mutableCopy];
+    [attrs removeObjectForKey:entityAttrName()];
+    [attrs removeObjectForKey:kReplyPrefixAttr];
+    attrs[NSForegroundColorAttributeName] = c;
+    NSString *str = m.string;
+    NSUInteger j = end;
+    while (j < len && [str characterAtIndex:j] == ' ') j++;
+    if (j < len) [m replaceCharactersInRange:NSMakeRange(end, j - end) withAttributedString:[[NSAttributedString alloc] initWithString:@"\u2028" attributes:attrs]];
+    else if (j > end) [m deleteCharactersInRange:NSMakeRange(end, j - end)];
+    [m insertAttributedString:[[NSAttributedString alloc] initWithString:@"To " attributes:attrs] atIndex:0];
+    return m;
+}
+
+// newDisplayText returns +1 (the "new" family): pass it through as a raw pointer so ARC
+// neither over-releases the original's result nor autoreleases ours.
+static void *my_entityNewDisplayText(id self, SEL _cmd) {
+    id d = (__bridge_transfer id)((void *(*)(id, SEL))orig_entityNewDisplayText)(self, _cmd);
+    @try {
+        if ([d isKindOfClass:NSAttributedString.class] && [(NSAttributedString *)d length]) {
+            NSMutableAttributedString *m = replyToLine(self, d);
+            if (m) d = m;
+        }
+    } @catch (__unused id e) {}
+    return (__bridge_retained void *)d;
+}
+
+static void installReplyPrefixHooks(void) {
+    Class status = objc_getClass("PTHTweetbotStatus"), field = objc_getClass("PTHTweetbotEntityTextField");
+    if (status) hookInstance(status, sel_registerName("attributedText:"), (IMP)my_statusAttributedText, &orig_statusAttributedText);
+    if (field) hookInstance(field, sel_registerName("newDisplayText"), (IMP)my_entityNewDisplayText, &orig_entityNewDisplayText);
+    tblog(@"reply prefix hooks: status=%d field=%d", orig_statusAttributedText != NULL, orig_entityNewDisplayText != NULL);
 }
 
 // ---- Label badges ------------------------------------------------------------
@@ -879,6 +980,7 @@ static void tweetbot_atproto_init(void) {
         neutralizeCloudKit();
         installWebURLHooks();
         installLinkCardHooks();
+        installReplyPrefixHooks();
         installLabelBadgeHooks();
         installAuthorStatsHooks();
         installTabShortcutFallback();

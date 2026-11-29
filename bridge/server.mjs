@@ -11,11 +11,27 @@ import http from "node:http";
 import { AtpClient } from "./atproto.mjs";
 import { userFromProfile, statusFromFeedItem, stableId, resolveActor, registerActor, registerPost, resolvePostRef, cardForId, buildFacets, twitterList, findList, listViewName, numId, snowflakeId, keyHash, tidMs, isoMs, postId, dmEvent, dmEventId, dmOtherDid } from "./shapes.mjs";
 import fs from "node:fs";
-import { quotedPost, TWITTER_DATE, hlsMasterForTweetbot, setLabelerState } from "./shapes.mjs";
+import { quotedPost, TWITTER_DATE, hlsMasterForTweetbot, setLabelerState, replyParentsToLearn } from "./shapes.mjs";
 
 const PORT = Number(process.env.BRIDGE_PORT || 8080);
 const atp = new AtpClient({ pds: process.env.BRIDGE_PDS || "https://bsky.social" });
 atp.onLabelers = setLabelerState;
+
+// A post view only names its parent by uri, so look up the parent authors we can't name
+// yet (getProfiles, 25 a call) before shaping replies: a reply's text starts "@parent "
+// (shapes.mjs replyTarget). Every getPost / getPostsMap does this, like bridge.m's.
+async function learnReplyParentHandles(posts) {
+  const dids = replyParentsToLearn(posts);
+  for (let i = 0; i < dids.length; i += 25) {
+    const pr = await atp.view("app.bsky.actor.getProfiles", { params: { actors: dids.slice(i, i + 25) } }).catch(() => null);
+    for (const p of pr?.profiles || []) registerActor(p.did, p.handle);
+  }
+}
+{
+  const getPost = atp.getPost.bind(atp), getPostsMap = atp.getPostsMap.bind(atp);
+  atp.getPost = async (uri) => { const p = await getPost(uri); if (p) await learnReplyParentHandles([p]); return p; };
+  atp.getPostsMap = async (uris) => { const m = await getPostsMap(uris); await learnReplyParentHandles([...m.values()]); return m; };
+}
 let ready = false;
 
 async function boot() {
@@ -450,6 +466,8 @@ async function threadReplies(uri) {
   const r = await atp.view("app.bsky.feed.getPostThread", { params: { uri, depth: 10, parentHeight: 0 } });
   const replies = [];
   const walk = (node, depth) => {
+    // the parent of every reply below (replyTarget names it)
+    if (node?.post?.author?.did) registerActor(node.post.author.did, node.post.author.handle);
     for (const child of node?.replies || []) {
       if (!child?.post) continue; // notFoundPost / blockedPost
       replies.push({ post: child.post, depth });
@@ -571,6 +589,7 @@ async function quoteStatuses(uris, q) {
   const seen = new Set(), out = [];
   for (const uri of uris) {
     const r = await atp.view("app.bsky.feed.getQuotes", { params: { uri, limit: 50 } }).catch(() => null);
+    await learnReplyParentHandles(r?.posts);
     for (const post of r?.posts || []) {
       if (!post?.uri || seen.has(post.uri)) continue;
       seen.add(post.uri);
@@ -1037,6 +1056,8 @@ async function pagedFeed(key, q, rankable, fetchPage) {
       mode = !rankable ? "time" : discover || (items.length >= 3 && !looksChronological(items)) ? "rank" : "time";
       if (discover || !rankable || items.length >= 10) { st.mode = mode; console.log(`[bridge] feed ${key} -> ${mode} ids`); }
     }
+    // Items without their parent (search results are bare posts) name it via a lookup.
+    await learnReplyParentHandles(items.filter((it) => !it.reply?.parent?.author?.handle).map((it) => it.post));
     let reachedSince = false;
     for (const it of items) {
       if (mode === "rank") {

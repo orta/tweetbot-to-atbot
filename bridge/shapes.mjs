@@ -61,12 +61,44 @@ function repostId(post, reason) {
 // handed out, but atproto needs a DID or handle. Every user we serialize records
 // stableId(did)->did and handle->did so users/show & user_timeline can map back.
 const actorRegistry = new Map();
+const handleByDid = new Map(); // did -> handle, for naming who a reply answers (replyTarget)
 export function registerActor(did, handle) {
   if (did) {
     actorRegistry.set(stableId(did), did);
     actorRegistry.set(did, did);
   }
   if (handle) actorRegistry.set(String(handle).toLowerCase(), did || handle);
+  if (did?.startsWith("did:") && handle && !String(handle).startsWith("did:")) handleByDid.set(did, String(handle));
+}
+// The DID a reply answers: the author of its parent (from the parent's at:// uri).
+function replyParentDid(post) {
+  const uri = post?.record?.reply?.parent?.uri;
+  return typeof uri === "string" && uri.startsWith("at://") ? uri.slice(5).split("/")[0] || null : null;
+}
+// A post view only names its parent by uri, so a reply whose parent author we haven't
+// seen yet can't say who it answers. The DIDs to look up (getProfiles) before shaping
+// `posts`; feed items and threads carry the parent itself instead.
+export function replyParentsToLearn(posts) {
+  const out = new Set();
+  for (const p of posts || []) {
+    const pdid = replyParentDid(p);
+    if (pdid && pdid !== p.author?.did && !handleByDid.has(pdid)) out.add(pdid);
+  }
+  return [...out];
+}
+// Who a reply answers, as { did, handle }: null for a top-level post, a reply to the
+// author's own post (a thread), a parent whose author we can't name, or a text that
+// already starts with that @handle. Tweetbot 3.5.8 has no "replying to" line in a
+// timeline row (it stores only the reply's status and user ids, and never reads
+// in_reply_to_screen_name or display_text_range); Twitter put the "@parent " in
+// full_text itself, which Tweetbot draws as is. So we do the same.
+function replyTarget(post) {
+  const pdid = replyParentDid(post);
+  if (!pdid || pdid === post.author?.did) return null;
+  const handle = handleByDid.get(pdid);
+  if (!handle || handle === "handle.invalid") return null;
+  if (String(post.record?.text || "").toLowerCase().startsWith("@" + handle.toLowerCase())) return null;
+  return { did: pdid, handle };
 }
 // Resolve a Twitter-style actor param (user_id or screen_name) to an AT identifier.
 export function resolveActor(param, fallbackDid) {
@@ -324,6 +356,9 @@ function cardStatus(post, ext) {
 // holds under that id, so it must come back under the same one).
 export function statusFromFeedItem(item) {
   const post = item.post || item;
+  // A feed item names the post's parent in full (reply.parent is a post view).
+  const parentAuthor = item.reply?.parent?.author;
+  if (parentAuthor?.did) registerActor(parentAuthor.did, parentAuthor.handle);
   const forced = item._id ? String(item._id) : null;
   const isRepost = item.reason?.$type === "app.bsky.feed.defs#reasonRepost";
   const status = statusFromPost(post, true);
@@ -342,7 +377,7 @@ function statusFromPost(post, allowQuote) {
   const q = allowQuote && quotedPost(post.embed);
   // A link card takes the quote box when there is no real quote (one box per status).
   const card = allowQuote && !q?.uri ? cardEmbed(post) : null;
-  const rendered = renderPost(rec, post, !!card);
+  const rendered = renderPost(rec, post, !!card, replyTarget(post));
   const status = {
     id_str: id,
     id: numId(id),
@@ -500,7 +535,7 @@ export const dmOtherDid = (convo, selfDid) => (convo?.members || []).map((m) => 
 // is linked like a shared tweet: the twitter.com permalink opens it inside Tweetbot.
 export function dmEvent(convo, msg, selfDid) {
   const sender = msg?.sender?.did || "";
-  const r = renderPost(msg || {}, {}, false);
+  const r = renderPost(msg || {}, {}, false, null);
   let text = r.full_text;
   const entities = { ...r.entities, urls: [...r.entities.urls] };
   const q = quotedPost(msg?.embed);
@@ -536,19 +571,27 @@ function prettyUrl(uri) {
 // that hides the synthetic trailing media URL, and `extended_entities` for photos.
 // `linkCard`: the external embed is shown as a card (cardStatus), so the trailing link
 // isn't appended to the text.
-function renderPost(rec, post, linkCard) {
+function renderPost(rec, post, linkCard, replyTo) {
   const text = rec.text || "";
   const b2c = byteToCharFn(text);
   const urls = [];
   const hashtags = [];
   const user_mentions = [];
   const media = [];
+  // `replyTo` ({did, handle}, see replyTarget): start the text with "@handle ", as
+  // Twitter's replies did. Facet indices are into `text`, after the prefix.
+  const prefix = replyTo ? `@${replyTo.handle} ` : "";
+  const shift = cpLen(prefix);
+  if (replyTo) {
+    const mid = stableId(replyTo.did);
+    user_mentions.push({ screen_name: replyTo.handle, name: replyTo.handle, id_str: mid, id: Number(mid), indices: [0, shift - 1] });
+  }
 
   for (const f of rec.facets || []) {
     const cs = b2c(f.index?.byteStart ?? 0);
     const ce = b2c(f.index?.byteEnd ?? 0);
     const slice = text.substring(cs, ce);
-    const idx = [cpAt(text, cs), cpAt(text, ce)];
+    const idx = [shift + cpAt(text, cs), shift + cpAt(text, ce)];
     for (const feat of f.features || []) {
       switch (feat.$type) {
         case "app.bsky.richtext.facet#link":
@@ -573,7 +616,7 @@ function renderPost(rec, post, linkCard) {
     }
   }
 
-  let full = text;
+  let full = prefix + text;
   const displayEnd = cpLen(full);
 
   // Photos: Twitter appends a short media URL to the text and flags it non-display

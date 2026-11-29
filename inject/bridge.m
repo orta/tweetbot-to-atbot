@@ -26,6 +26,7 @@ static NSString *stableId(NSString *key);
 static NSString *resolveActor(NSString *param, NSString *fallbackDid);
 static NSString *selfUserId(void);
 static BOOL dmReloadPartners(void);
+static void learnReplyParentHandles(NSArray *posts);
 static NSMutableDictionary<NSString *, NSString *> *gActorRegistry;      // id/handle -> did
 static NSMutableDictionary<NSString *, NSDictionary *> *gPostRegistry;   // id -> {uri,cid,...}
 
@@ -288,6 +289,7 @@ static BOOL atpDeleteAtUri(NSString *atUri, NSString **errOut) {
 static NSDictionary *atpGetPost(NSString *uri, NSString **errOut) {
     id r = atpView(@"app.bsky.feed.getPosts", @{ @"uris": uri }, errOut);
     NSArray *posts = [r isKindOfClass:NSDictionary.class] ? r[@"posts"] : nil;
+    if (posts.count) learnReplyParentHandles(posts);
     return posts.count ? posts[0] : nil;
 }
 
@@ -299,6 +301,7 @@ static NSDictionary<NSString *, NSDictionary *> *atpGetPostsMap(NSArray<NSString
         id r = atpView(@"app.bsky.feed.getPosts", @{ @"uris": chunk }, NULL);
         for (NSDictionary *p in ([r isKindOfClass:NSDictionary.class] ? r[@"posts"] : @[])) if (p[@"uri"]) out[p[@"uri"]] = p;
     }
+    learnReplyParentHandles(out.allValues);
     return out;
 }
 
@@ -597,11 +600,50 @@ static NSObject *actorLock(void) {
     static NSObject *lock; static dispatch_once_t once; dispatch_once(&once, ^{ lock = [NSObject new]; });
     return lock;
 }
+// did -> handle, for naming who a reply answers (replyTarget). Same lock.
+static NSMutableDictionary<NSString *, NSString *> *gHandleByDid = nil;
 static void registerActor(NSString *did, NSString *handle) {
     @synchronized (actorLock()) {
         if (!gActorRegistry) gActorRegistry = [NSMutableDictionary dictionary];
         if (did.length) { gActorRegistry[stableId(did)] = did; gActorRegistry[did] = did; }
         if (handle.length) gActorRegistry[handle.lowercaseString] = did ?: handle;
+        if ([did hasPrefix:@"did:"] && handle.length && ![handle hasPrefix:@"did:"]) {
+            if (!gHandleByDid) gHandleByDid = [NSMutableDictionary dictionary];
+            gHandleByDid[did] = handle;
+        }
+    }
+}
+static NSString *handleForDid(NSString *did) {
+    if (!did.length) return nil;
+    @synchronized (actorLock()) { return gHandleByDid[did]; }
+}
+static NSString *didOfAtUri(id uri) {
+    if (![uri isKindOfClass:NSString.class] || ![uri hasPrefix:@"at://"]) return nil;
+    NSString *did = [[uri substringFromIndex:5] componentsSeparatedByString:@"/"].firstObject;
+    return did.length ? did : nil;
+}
+// The DID a reply answers: the author of its parent (from the parent's at:// uri).
+static NSString *replyParentDid(NSDictionary *post) {
+    NSDictionary *rec = [post[@"record"] isKindOfClass:NSDictionary.class] ? post[@"record"] : nil;
+    NSDictionary *reply = [rec[@"reply"] isKindOfClass:NSDictionary.class] ? rec[@"reply"] : nil;
+    return [reply[@"parent"] isKindOfClass:NSDictionary.class] ? didOfAtUri(reply[@"parent"][@"uri"]) : nil;
+}
+// A post view only names its parent by uri, so a reply whose parent author we haven't
+// seen yet can't say who it answers. Look those authors up (getProfiles, 25 a call)
+// before shaping the posts. Feed items and threads carry the parent itself instead.
+static void learnReplyParentHandles(NSArray *posts) {
+    NSMutableOrderedSet<NSString *> *missing = [NSMutableOrderedSet orderedSet];
+    for (NSDictionary *p in posts) {
+        if (![p isKindOfClass:NSDictionary.class]) continue;
+        NSString *pdid = replyParentDid(p);
+        NSString *author = [p[@"author"] isKindOfClass:NSDictionary.class] ? jsonString(p[@"author"], @"did") : nil;
+        if (pdid && ![pdid isEqual:author] && !handleForDid(pdid)) [missing addObject:pdid];
+    }
+    NSArray *dids = missing.array;
+    for (NSUInteger i = 0; i < dids.count; i += 25) {
+        id pr = atpView(@"app.bsky.actor.getProfiles", @{ @"actors": [dids subarrayWithRange:NSMakeRange(i, MIN(25, dids.count - i))] }, NULL);
+        for (NSDictionary *prof in ([pr isKindOfClass:NSDictionary.class] && [pr[@"profiles"] isKindOfClass:NSArray.class] ? pr[@"profiles"] : @[]))
+            if ([prof isKindOfClass:NSDictionary.class]) registerActor(jsonString(prof, @"did"), jsonString(prof, @"handle"));
     }
 }
 static NSString *resolveActor(NSString *param, NSString *fallbackDid) {
@@ -806,11 +848,18 @@ static NSDictionary *fitSize(double w, double h, double box, NSString *resize) {
 // Render an atproto post record into Twitter text + entities with real `indices`,
 // a `display_text_range` that hides the synthetic trailing media URL, and media.
 // `linkCard`: the post's external embed is shown as a card (see cardStatus), so the
-// trailing link isn't appended to the text.
-static NSDictionary *renderPost(NSDictionary *rec, NSDictionary *post, BOOL linkCard) {
+// trailing link isn't appended to the text. `replyTo` ({did, handle}, see replyTarget):
+// start the text with "@handle ", as Twitter's replies did.
+static NSDictionary *renderPost(NSDictionary *rec, NSDictionary *post, BOOL linkCard, NSDictionary *replyTo) {
     NSString *text = rec[@"text"] ?: @"";
     NSMutableArray *urls = [NSMutableArray array], *hashtags = [NSMutableArray array],
                    *mentions = [NSMutableArray array], *media = [NSMutableArray array];
+    NSString *prefix = replyTo ? [NSString stringWithFormat:@"@%@ ", replyTo[@"handle"]] : @"";
+    NSUInteger shift = cpCount(prefix); // facet indices are into `text`, after the prefix
+    if (replyTo) {
+        NSString *mid = stableId(replyTo[@"did"]);
+        [mentions addObject:@{ @"screen_name": replyTo[@"handle"], @"name": replyTo[@"handle"], @"id_str": mid, @"id": numId(mid), @"indices": @[@0, @(shift - 1)] }];
+    }
 
     for (NSDictionary *f in (rec[@"facets"] ?: @[])) {
         NSDictionary *index = f[@"index"];
@@ -818,7 +867,7 @@ static NSDictionary *renderPost(NSDictionary *rec, NSDictionary *post, BOOL link
         NSUInteger ce = byteToChar(text, [index[@"byteEnd"] unsignedIntegerValue]);
         if (ce > text.length) ce = text.length; if (cs > ce) cs = ce;
         NSString *slice = [text substringWithRange:NSMakeRange(cs, ce - cs)];
-        NSArray *idx = @[@(cpAt(text, cs)), @(cpAt(text, ce))];
+        NSArray *idx = @[@(shift + cpAt(text, cs)), @(shift + cpAt(text, ce))];
         for (NSDictionary *feat in (f[@"features"] ?: @[])) {
             NSString *t = feat[@"$type"];
             if ([t isEqual:@"app.bsky.richtext.facet#link"]) {
@@ -835,7 +884,7 @@ static NSDictionary *renderPost(NSDictionary *rec, NSDictionary *post, BOOL link
         }
     }
 
-    NSMutableString *full = [text mutableCopy];
+    NSMutableString *full = [[prefix stringByAppendingString:text] mutableCopy];
     NSUInteger displayEnd = cpCount(full);
 
     NSDictionary *embed = post[@"embed"];
@@ -1051,8 +1100,31 @@ static NSDictionary *retweetWrapper(NSDictionary *status, NSDictionary *rendered
 // `item[@"_id"]` (optional) forces the top-level status id: a ranked feed's position id,
 // or the id statuses/show was asked for (Tweetbot merges the reply into the status it
 // holds under that id, so it must come back under the same one).
+// Who a reply answers, as { did, handle }: nil for a top-level post, a reply to the
+// author's own post (a thread), a parent whose author we can't name, or a text that
+// already starts with that @handle. Tweetbot 3.5.8 has no "replying to" line in a
+// timeline row (it stores only the reply's status and user ids, and never reads
+// in_reply_to_screen_name or display_text_range); Twitter put the "@parent " in
+// full_text itself, which Tweetbot draws as is. So we do the same.
+static NSDictionary *replyTarget(NSDictionary *post) {
+    NSString *pdid = replyParentDid(post);
+    if (!pdid) return nil;
+    NSString *author = [post[@"author"] isKindOfClass:NSDictionary.class] ? jsonString(post[@"author"], @"did") : nil;
+    if ([pdid isEqual:author]) return nil;
+    NSString *handle = handleForDid(pdid);
+    if (!handle.length || [handle isEqual:@"handle.invalid"]) return nil;
+    NSString *text = jsonString(post[@"record"], @"text") ?: @"";
+    NSString *at = [@"@" stringByAppendingString:handle];
+    if ([text rangeOfString:at options:NSAnchoredSearch | NSCaseInsensitiveSearch].location != NSNotFound) return nil;
+    return @{ @"did": pdid, @"handle": handle };
+}
+
 static NSDictionary *statusFromFeedItem(NSDictionary *item) {
     NSDictionary *post = item[@"post"] ?: item;
+    // A feed item names the post's parent in full (reply.parent is a post view).
+    NSDictionary *parentAuthor = [item[@"reply"] isKindOfClass:NSDictionary.class] && [item[@"reply"][@"parent"] isKindOfClass:NSDictionary.class]
+        ? item[@"reply"][@"parent"][@"author"] : nil;
+    if ([parentAuthor isKindOfClass:NSDictionary.class]) registerActor(jsonString(parentAuthor, @"did"), jsonString(parentAuthor, @"handle"));
     NSString *forcedId = [item[@"_id"] isKindOfClass:NSString.class] && [item[@"_id"] length] ? item[@"_id"] : nil;
     NSDictionary *status = statusFromPost(post, YES);
     NSDictionary *reason = item[@"reason"];
@@ -1081,7 +1153,7 @@ static NSDictionary *statusFromPost(NSDictionary *post, BOOL allowQuote) {
     NSDictionary *q = allowQuote ? quotedPost(post[@"embed"]) : nil;
     // A link card takes the quote box when there is no real quote (one box per status).
     NSDictionary *card = allowQuote && !q[@"uri"] ? cardEmbed(post) : nil;
-    NSDictionary *rendered = renderPost(rec, post, card != nil);
+    NSDictionary *rendered = renderPost(rec, post, card != nil, replyTarget(post));
     NSMutableDictionary *status = [@{
         @"id_str": id_, @"id": numId(id_),
         @"full_text": rendered[@"full_text"], @"text": rendered[@"full_text"],
@@ -1253,6 +1325,14 @@ static NSArray *pagedFeed(NSString *key, NSDictionary *query, BOOL rankable, Fee
                 tblog(@"[bridge] feed %@ -> %@ ids", key, mode);
             }
         }
+        // Items without their parent (search results are bare posts) name it via a lookup.
+        NSMutableArray *bare = [NSMutableArray array];
+        for (NSDictionary *it in items) {
+            if (![it isKindOfClass:NSDictionary.class] || ![it[@"post"] isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *parent = [it[@"reply"] isKindOfClass:NSDictionary.class] ? it[@"reply"][@"parent"] : nil;
+            if (![parent isKindOfClass:NSDictionary.class] || !jsonString(parent[@"author"], @"handle")) [bare addObject:it[@"post"]];
+        }
+        learnReplyParentHandles(bare);
         BOOL reachedSince = NO;
         for (NSDictionary *it in items) {
             if (![it isKindOfClass:NSDictionary.class] || ![it[@"post"] isKindOfClass:NSDictionary.class]) continue;
@@ -1331,6 +1411,9 @@ static FeedFetch viewFetch(NSString *nsid, NSDictionary *params) {
 
 static void collectReplies(id node, NSUInteger depth, NSMutableArray *out) {
     if (![node isKindOfClass:NSDictionary.class]) return;
+    // the parent of every reply below (replyTarget names it)
+    NSDictionary *author = [node[@"post"] isKindOfClass:NSDictionary.class] ? node[@"post"][@"author"] : nil;
+    if ([author isKindOfClass:NSDictionary.class]) registerActor(jsonString(author, @"did"), jsonString(author, @"handle"));
     for (NSDictionary *child in ([node[@"replies"] isKindOfClass:NSArray.class] ? node[@"replies"] : @[])) {
         // notFoundPost / blockedPost carry no `post`
         if (![child isKindOfClass:NSDictionary.class] || ![child[@"post"] isKindOfClass:NSDictionary.class]) continue;
@@ -1654,6 +1737,7 @@ static NSArray *quoteStatuses(NSArray<NSString *> *uris, NSDictionary *query) {
     for (NSString *uri in uris) {
         id r = atpView(@"app.bsky.feed.getQuotes", @{ @"uri": uri, @"limit": @50 }, NULL);
         NSArray *posts = [r isKindOfClass:NSDictionary.class] && [r[@"posts"] isKindOfClass:NSArray.class] ? r[@"posts"] : @[];
+        learnReplyParentHandles(posts);
         for (NSDictionary *post in posts) {
             if (![post isKindOfClass:NSDictionary.class] || ![post[@"uri"] isKindOfClass:NSString.class] || [seen containsObject:post[@"uri"]]) continue;
             [seen addObject:post[@"uri"]];
@@ -2005,7 +2089,7 @@ static NSComparisonResult (^const dmNewestFirst)(NSDictionary *, NSDictionary *)
 static NSDictionary *dmEvent(NSDictionary *convo, NSDictionary *msg) {
     NSString *convoId = jsonString(convo, @"id") ?: @"", *eid = dmEventId(convoId, msg);
     NSString *sender = jsonString(msg[@"sender"], @"did") ?: @"";
-    NSDictionary *r = renderPost(msg, @{}, NO); // text + facets -> entities, code-point indices
+    NSDictionary *r = renderPost(msg, @{}, NO, nil); // text + facets -> entities, code-point indices
     NSMutableString *text = [r[@"full_text"] mutableCopy];
     NSMutableDictionary *entities = [r[@"entities"] mutableCopy];
     // A shared post (app.bsky.embed.record) is linked like a shared tweet. The twitter.com
