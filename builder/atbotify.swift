@@ -28,6 +28,9 @@ func arg(_ name: String) -> String? {
 func die(_ msg: String) -> Never { FileHandle.standardError.write("✗ \(msg)\n".data(using: .utf8)!); exit(1) }
 func step(_ msg: String) { print("→ \(msg)") }
 
+// Line-buffer stdout: the GUI reads it through a pipe, where it would otherwise only
+// arrive in one lump when the engine exits.
+setvbuf(stdout, nil, _IOLBF, 0)
 let fm = FileManager.default
 if let app = arg("recolor-icon") { recolorAppIcon((app as NSString).expandingTildeInPath); exit(0) }
 let tweetbot = arg("tweetbot") ?? "/Applications/Tweetbot.app"
@@ -282,11 +285,18 @@ let ent = """
 """
 let entPath = NSTemporaryDirectory() + "atbot.entitlements"
 try! ent.write(toFile: entPath, atomically: true, encoding: .utf8)
+// codesign reports "replacing existing signature" for every bundle; keep its output for
+// failures so the GUI's log stays readable.
 func sign(_ p: String, entitlements: Bool) {
     var a = ["--force", "-s", "-"]
     if entitlements { a += ["--entitlements", entPath] }
     a.append(p)
-    _ = run("/usr/bin/codesign", a)
+    let proc = Process(); proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign"); proc.arguments = a
+    let out = Pipe(); proc.standardOutput = out; proc.standardError = out
+    do { try proc.run() } catch { die("failed to launch codesign: \(error)") }
+    let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    proc.waitUntilExit()
+    if proc.terminationStatus != 0 { print(text, terminator: ""); die("codesign failed for \((p as NSString).lastPathComponent)") }
 }
 sign("\(C)/Frameworks/libtweetbot-atproto.dylib", entitlements: false)
 sign("\(C)/Frameworks/Model.framework", entitlements: false)

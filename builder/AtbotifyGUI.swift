@@ -98,14 +98,30 @@ final class Controller: NSObject, NSApplicationDelegate {
 
         let scroll = NSScrollView(frame: NSRect(x: 20, y: 20, width: 480, height: 88))
         scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
+        // The log has to start as wide as the scroll view and follow it: NSTextView() is
+        // zero-sized, and with widthTracksTextView its text wrapped to a zero-width column,
+        // so nothing ever showed (only a scroller for the invisible text).
+        let content = scroll.contentSize
+        log.frame = NSRect(origin: .zero, size: content)
+        log.minSize = NSSize(width: 0, height: content.height)
+        log.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        log.isVerticallyResizable = true; log.isHorizontallyResizable = false
+        log.autoresizingMask = [.width]
+        log.textContainer?.containerSize = NSSize(width: content.width, height: .greatestFiniteMagnitude)
+        log.textContainer?.widthTracksTextView = true
+        log.textContainerInset = NSSize(width: 2, height: 4)
         log.isEditable = false; log.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
-        log.minSize = .zero; log.maxSize = NSSize(width: .max, height: .max); log.isVerticallyResizable = true
-        log.textContainer?.containerSize = NSSize(width: 480, height: .max); log.textContainer?.widthTracksTextView = true
         scroll.documentView = log; v.addSubview(scroll)
 
         window.contentView = v
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+
+        // Testing: ATBOTIFY_TEST_OUT=<path> builds straight there with dummy credentials (no
+        // save panel, nothing opened afterwards), so the log can be checked without typing.
+        if let test = ProcessInfo.processInfo.environment["ATBOTIFY_TEST_OUT"] {
+            build(to: URL(fileURLWithPath: test), handle: "test.invalid", pw: "test", openWhenDone: false)
+        }
     }
 
     func append(_ s: String) {
@@ -144,25 +160,48 @@ final class Controller: NSObject, NSApplicationDelegate {
         save.directoryURL = URL(fileURLWithPath: (NSHomeDirectory() as NSString).appendingPathComponent("Applications"))
         save.begin { resp in
             guard resp == .OK, let out = save.url else { return }
-            self.button.isEnabled = false
-            self.append("Building \(out.path)…\n")
-            let args = ["--tweetbot", self.tweetbotField.stringValue, "--out", out.path,
-                        "--dylib", dylib, "--handle", handle, "--app-password", pw]
+            self.build(to: out, handle: handle, pw: pw, openWhenDone: true)
+        }
+    }
 
-            DispatchQueue.global().async {
-                let p = Process(); p.executableURL = URL(fileURLWithPath: atbotify); p.arguments = args
-                let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
-                pipe.fileHandleForReading.readabilityHandler = { h in
-                    if let s = String(data: h.availableData, encoding: .utf8), !s.isEmpty { self.append(s) }
-                }
-                do { try p.run(); p.waitUntilExit() } catch { self.append("✗ \(error)\n") }
-                pipe.fileHandleForReading.readabilityHandler = nil
-                DispatchQueue.main.async {
-                    self.button.isEnabled = true
-                    if p.terminationStatus == 0 {
-                        self.append("\n✓ Done. Launching atbot…\n")
-                        NSWorkspace.shared.open(out)
-                    }
+    func build(to out: URL, handle: String, pw: String, openWhenDone: Bool) {
+        guard let res = Bundle.main.resourcePath else { return }
+        let atbotify = res + "/atbotify", dylib = res + "/libtweetbot-atproto.dylib"
+        self.button.isEnabled = false
+        self.append("Building \(out.path)…\n")
+        let args = ["--tweetbot", self.tweetbotField.stringValue, "--out", out.path,
+                    "--dylib", dylib, "--handle", handle, "--app-password", pw]
+
+        DispatchQueue.global().async {
+            let p = Process(); p.executableURL = URL(fileURLWithPath: atbotify); p.arguments = args
+            let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
+            // Hand the log whole lines only: a read can end mid-way through a multi-byte
+            // character ("→", "✓"), which wouldn't decode on its own.
+            let lock = NSLock(); var pending = Data()
+            func flush(_ chunk: Data, final: Bool) {
+                lock.lock(); pending.append(chunk)
+                var take = Data()
+                if final { take = pending; pending.removeAll() }
+                else if let nl = pending.lastIndex(of: 0x0a) { take = pending[...nl]; pending.removeSubrange(...nl) }
+                lock.unlock()
+                if !take.isEmpty { self.append(String(decoding: take, as: UTF8.self)) }
+            }
+            pipe.fileHandleForReading.readabilityHandler = { h in
+                let d = h.availableData
+                if !d.isEmpty { flush(d, final: false) }
+            }
+            var launched = false
+            do { try p.run(); launched = true; p.waitUntilExit() } catch { self.append("✗ \(error)\n") }
+            pipe.fileHandleForReading.readabilityHandler = nil
+            flush(pipe.fileHandleForReading.readDataToEndOfFile(), final: true) // whatever was still in the pipe
+            let status = launched ? p.terminationStatus : -1
+            DispatchQueue.main.async {
+                self.button.isEnabled = true
+                if status == 0 {
+                    self.append(openWhenDone ? "\n✓ Done. Launching atbot…\n" : "\n✓ Done.\n")
+                    if openWhenDone { NSWorkspace.shared.open(out) }
+                } else if launched {
+                    self.append("\n✗ atbot wasn't created (exit \(status))\n")
                 }
             }
         }

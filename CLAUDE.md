@@ -447,7 +447,10 @@ real click.
 - `builder/atbotify.swift` — native Swift engine (ports receipt-patch + injection, recolours
   the icon, bundles the dylib; end users need only macOS). `builder/AtbotifyGUI.swift` —
   AppKit front-end (no PDS field: the bridge resolves it; "Create password", with the default
-  browser's icon, opens bsky.app's App Passwords). `builder/package.sh` — assembles `dist/Atbotify.app`. `builder/make-art.swift`
+  browser's icon, opens bsky.app's App Passwords). To test the GUI and its log without the
+  save panel, run its binary with `ATBOTIFY_TEST_OUT=<path>` (dummy credentials, nothing opened
+  after). Launch the binary itself rather than `open`: `open` on a copy with the same bundle
+  id activates an Atbotify that's already running instead. `builder/package.sh` — assembles `dist/Atbotify.app`. `builder/make-art.swift`
   draws `Atbotify.icns` and `dmg-background.tiff` (outputs committed; re-run with
   `swift builder/make-art.swift` after editing).
 - `scripts/release.mjs` — Developer ID-sign + notarize + staple `Atbotify.app` →
