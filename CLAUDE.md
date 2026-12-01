@@ -352,7 +352,21 @@ real click.
   into several rows. Mentions now page: `mentionsFetch` reads notification pages until it has
   `count` mentions/replies (≤5 pages, stopping at a refresh's `since_id` time), via `pagedFeed`.
   Before, it read only the newest 100 notifications, and a run of likes left Mentions with a
-  handful of posts and no older page.
+  handful of posts and no older page. **Refreshing**: nothing polls the notifications cursor.
+  `-[PTHTweetbotAccountsController _refreshIfNeeded]` (main binary, ~every 60 s) runs
+  `loadNewerIfNeeded:` on each account's home and *mentions* cursors and refreshes DMs, and a
+  cursor controller loads its cursor once (`setTweetbotCursor:` → `loadNewerIfNeeded`). Columns
+  the poller skips (lists, searches, user timelines, trends) get a `PTHTweetbotAutorefresher`
+  (120 s timer → the controller's `loadNewer`). The unread dot counts the polled mentions cursor,
+  so a new mention used to light the dot while the tab never loaded it, and the dot stuck.
+  notifications.m now watches `PTHTweetbotCursorDidUpdateNotification` (object = the cursor).
+  When the mentions cursor's newest post is newer than any post the tab holds, the
+  notifications cursor runs `loadNewer:` (once per post). Showing the tab
+  (`-[PTHTweetbotCursorController viewDidAppear]`, which fires on every tab switch) loads newer
+  if the last load was more than 20 s ago. Under 20 s the controller's `loadNewer` only flashes
+  the spinner. A newer load (type 1) reads interactions from `_interactionsSinceDate` to now even
+  when no new mentions come back. The server fetch behind them is still capped at once per
+  150 s, so a quote (which reaches the tab only through `interactions`) can lag behind the dot.
 - **DMs** (`PTHTweetbotAccountMessages`, Model): Twitter's DM events API.
   `direct_messages/events/list.json?count=50[&cursor=]`, following `next_cursor` until it meets
   a message id it already holds, so a cold start pages through everything. Each
@@ -486,7 +500,8 @@ real click.
   top right, and gives way to a long name or the "Follows you" pill.
 - **Notifications tab**: the Mentions tab shows Tweetbot's own Activity view: likes, reposts,
   follows and quotes as collated rows ("X and 3 others followed you.") between mentions and
-  replies; rows open the post or the follower. Mentions page through older notifications.
+  replies; rows open the post or the follower. Mentions page through older notifications. The
+  tab reloads when shown and follows the polled Mentions cursor, so the unread dot clears.
 - **Dependency-free injection**: PTHCommon has ~5 KB header padding (the main binary has 16
   bytes), so `inject-framework.mjs` adds the `LC_LOAD_DYLIB` in place — no LIEF, no relocation.
   `DYLD_INSERT_LIBRARIES` is out (the sandboxed/signed binary is "restricted", dyld strips it).

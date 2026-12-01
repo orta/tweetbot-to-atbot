@@ -22,6 +22,7 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <dlfcn.h>
 
 void tblog(NSString *fmt, ...);
 
@@ -198,6 +199,73 @@ static void my_activityMouseDown(NSView *self, SEL _cmd, NSEvent *event) {
     if (ctrl && isActivityItem(item)) openActivity(ctrl, item);
 }
 
+// ---- Keeping the tab fresh --------------------------------------------------------------
+// Nothing refreshed the notifications cursor after its first load: the controller loads a
+// cursor once, when it is set (-setTweetbotCursor: -> -loadNewerIfNeeded), and the Mentions
+// tab used to stay fresh only because -[PTHTweetbotAccountsController _refreshIfNeeded]
+// polls every account's home and *mentions* cursors (about once a minute). The unread dot
+// still counts that polled mentions cursor, so a new mention lit the dot while the tab
+// couldn't show it, and the read marker (forwarded to the mentions cursor) never got past
+// it. So:
+//  * when the mentions cursor holds a newer post than the tab, the notifications cursor
+//    loads newer too, once per new post. A quote reaches the tab through the interactions
+//    table, which Tweetbot refreshes at most every 150 s, so a quote can lag behind;
+//  * showing the tab loads newer, unless it loaded in the last 20 s (the controller's own
+//    floor: under it -loadNewer only flashes the spinner).
+static Class gNotificationsCursorClass, gMentionsCursorClass;
+
+static long long tidOf(id obj) {
+    SEL s = sel_registerName("tid");
+    return [obj respondsToSelector:s] ? ((long long (*)(id, SEL))objc_msgSend)(obj, s) : 0;
+}
+
+static BOOL cursorFlag(id cursor, const char *name) {
+    SEL s = sel_registerName(name);
+    return [cursor respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(cursor, s);
+}
+
+// The newest post a cursor holds. Interaction groups don't count: their tid is the time of
+// their newest like / follow, not a post.
+static long long newestStatusTID(id cursor) {
+    NSArray *items = nmsg0(cursor, "items");
+    if (![items isKindOfClass:NSArray.class]) return 0;
+    long long best = 0;
+    for (id it in items) {
+        id status = it;
+        if (gCollatedClass && [it isKindOfClass:gCollatedClass] && !(status = nmsg0(it, "status"))) continue;
+        best = MAX(best, tidOf(status));
+    }
+    return best;
+}
+
+static const void *kRequestedTIDKey = &kRequestedTIDKey;
+static void mentionsCursorDidUpdate(id mentions) {
+    id account = nmsg0(mentions, "account");
+    id user = account ? nmsg0(account, "currentUser") : nil;
+    // The ivar, not -notificationsCursor, which would create one for an account without the tab.
+    Ivar iv = user ? class_getInstanceVariable(object_getClass(user), "_notificationsCursor") : NULL;
+    id notes = iv ? object_getIvar(user, iv) : nil;
+    if (![notes isKindOfClass:gNotificationsCursorClass] || !cursorFlag(notes, "hasRefreshed")) return;
+    if (cursorFlag(notes, "isLoadingNewer")) return; // that load may predate the post: try on the next update
+    long long want = newestStatusTID(mentions);
+    if (want <= newestStatusTID(notes)) return;
+    if ([objc_getAssociatedObject(notes, kRequestedTIDKey) longLongValue] >= want) return; // already asked for it
+    objc_setAssociatedObject(notes, kRequestedTIDKey, @(want), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    tblog(@"notifications: Mentions has %lld and the tab doesn't, loading newer", want);
+    ((void (*)(id, SEL, id))objc_msgSend)(notes, sel_registerName("loadNewer:"), nil); // a nil block is fine
+}
+
+static void (*orig_cursorViewDidAppear)(id, SEL);
+static void my_cursorViewDidAppear(id self, SEL _cmd) {
+    orig_cursorViewDidAppear(self, _cmd);
+    id cursor = nmsg0(self, "tweetbotCursor");
+    if (![cursor isKindOfClass:gNotificationsCursorClass] || !cursorFlag(cursor, "hasRefreshed") || cursorFlag(cursor, "isLoadingNewer")) return;
+    double since = ((double (*)(id, SEL))objc_msgSend)(cursor, sel_registerName("lastLoadNewerInterval"));
+    if (since <= 20) return;
+    tblog(@"notifications: tab shown %.0f s after its last load, loading newer", since);
+    ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("loadNewer"));
+}
+
 // The header says what the tab now is.
 static id my_mentionsInitTitled(id self, SEL _cmd, id user) {
     id r = my_mentionsInit(self, _cmd, user);
@@ -217,8 +285,9 @@ static void atbot_notifications_init(void) {
     @autoreleasepool {
         gCollatedClass = objc_getClass("PTHTweetbotCurrentUserCollatedInteraction");
         gActivityCellClass = objc_getClass("PTHTweetbotCollatedActivityCell");
-        Class cursor = objc_getClass("PTHTweetbotCurrentUserNotificationsCursor");
-        BOOL ready = gCollatedClass && gActivityCellClass && cursor
+        gNotificationsCursorClass = objc_getClass("PTHTweetbotCurrentUserNotificationsCursor");
+        gMentionsCursorClass = objc_getClass("PTHTweetbotCurrentUserMentionsCursor");
+        BOOL ready = gCollatedClass && gActivityCellClass && gNotificationsCursorClass && gMentionsCursorClass
             && class_getClassMethod(gActivityCellClass, sel_registerName("cellHeightForInteraction:width:"))
             && class_getInstanceMethod(gActivityCellClass, sel_registerName("setInteraction:"))
             && class_getInstanceMethod(gActivityCellClass, sel_registerName("initWithColorGroupName:"));
@@ -231,6 +300,7 @@ static void atbot_notifications_init(void) {
             { "PTHTweetbotCursorController", "viewStatusDetails:", (IMP)my_viewStatusDetails, (IMP *)&orig_viewStatusDetails },
             { "PTHTweetbotStatusCursorController", "validateMenuItem:", (IMP)my_validateMenuItem, (IMP *)&orig_validateMenuItem },
             { "PTHTweetbotCollatedActivityCell", "mouseDown:", (IMP)my_activityMouseDown, (IMP *)&orig_activityMouseDown },
+            { "PTHTweetbotCursorController", "viewDidAppear", (IMP)my_cursorViewDidAppear, (IMP *)&orig_cursorViewDidAppear },
         };
         const size_t n = sizeof hooks / sizeof hooks[0];
         for (size_t i = 0; i < n; i++) {
@@ -240,6 +310,11 @@ static void atbot_notifications_init(void) {
         }
         if (!ready) { tblog(@"notifications: Tweetbot's activity pieces are missing; Mentions stays as is"); return; }
         for (size_t i = 0; i < n; i++) *hooks[i].orig = method_setImplementation(hooks[i].m, hooks[i].repl);
+        NSString *__unsafe_unretained const *didUpdate = (NSString *__unsafe_unretained const *)dlsym(RTLD_DEFAULT, "PTHTweetbotCursorDidUpdateNotification");
+        [NSNotificationCenter.defaultCenter addObserverForName:(didUpdate && *didUpdate) ? *didUpdate : @"PTHTweetbotCursorDidUpdateNotification"
+                                                        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            if ([note.object isKindOfClass:gMentionsCursorClass] && notificationsEnabled()) mentionsCursorDidUpdate(note.object);
+        }];
         tblog(@"notifications hooks installed");
     }
 }
