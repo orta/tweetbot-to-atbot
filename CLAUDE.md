@@ -85,7 +85,8 @@ one (launch the binary directly so the env reaches it — `open` won't pass it).
 ### OAuth now completes in-app (no browser)
 
 `my_openURL` in `redirect.m` intercepts the authorize-step `openURL:` and, instead of opening
-Safari, re-opens the `atbot://` callback (from `bridge_oauth_callback_url()`), which
+Safari, re-opens the `atbot://` callback (from `bridge_oauth_callback_url()`) with
+`openURLs:withApplicationAtURL:` naming this app's own bundle (`activates = NO`), which
 LaunchServices routes straight back to the running app's GetURL handler. So **clicking the
 welcome Authorize button adds the account in one shot** — no browser, no manual callback
 delivery. (For a from-scratch manual drive you can still `open -b io.orta.atbot
@@ -439,6 +440,24 @@ real click.
   adds `-changeTab:` to `PTHTweetbotAppDelegate` (end of the responder chain): bring the
   front-most `mainWindowControllers` window forward (or `newMainWindow:` if none), then call
   the VC's `changeTab:` directly. lldb attaches fine to the running ad-hoc `atbot` for this kind of RE.
+- **"Unable to Access Account" (sign in again)**: `-[PTHTweetbotAccount verifyAccess:]` (Model)
+  GETs `account/verify_credentials.json` and treats **any** error, a 5xx included, as revoked
+  tokens. It runs after 5 requests in a row came back 400/401/403 (`_unauthorizedCount`), after
+  Twitter error 215, and from `PTHTweetbotAccountRequestQueue` before requests that go out
+  without OAuth values. That last path makes it about every 20 s here, with those requests
+  waiting on it. On error it calls the block the app delegate gave `+[PTHTweetbotAccount
+  setAuthHandler:]`, which shows `+[PTHTweetbotError authenticationErrorForAccountName:]` through
+  `+[PTHTweetbotErrorController showError:forViewController:completion:]`. That error's
+  `okBlock` is `[mainWindowController authenticateAccount:completion:]`. A static flag lets only
+  one run at a time, and a failed sign-in holds it for 30 s. The bridge's `access_token`
+  validates nothing, so in atbot signing in again never fixes anything, and an AppView 502 on
+  `getProfile` was enough to show the alert. Now `verify_credentials` never fails
+  (`verifyCredentialsUser`: the last profile seen, refetched at most every 5 min; Tweetbot
+  ignores the body). If the alert fires anyway, redirect.m (`installSilentReauth`) tags that
+  error and runs its `okBlock` instead of showing it. The sign-in's completion block starts
+  with `[NSApp activateIgnoringOtherApps:YES]` (to come back from the browser), so the hook
+  swallows that one activation. To test, force a `verify_credentials` error, e.g. a temporary
+  one-shot `NSUserDefaults` switch in the route.
 - **Testing dialog gotcha**: the macOS "unexpectedly quit… Reopen?" loop during testing is a
   self-inflicted artifact of force-killing atbot. Quit cleanly
   (`osascript -e 'tell application "atbot" to quit'`), and/or
@@ -480,7 +499,9 @@ real click.
 
 - **Reads** (home/mentions/user timelines, profiles, users/show), **feeds+lists** in the
   dropdown, **in-app OAuth** (one click, no browser), account **persistence**, and the
-  **in-process bridge** (no Node in the shipping app).
+  **in-process bridge** (no Node in the shipping app). No "Unable to Access Account" alerts:
+  an upstream blip no longer fails `verify_credentials`, and if the alert fires anyway the app
+  signs in again by itself, in the background.
 - **Write actions**: post (with link/mention facets)/like/repost/follow/delete via
   `com.atproto.repo.*` + `app.bsky.*` (shapes stash `_atproto_uri`/`_cid`/`_did`/`_handle`
   for write-backs; registries `resolvePostRef`/`resolveActor` map numeric ids back). Optimistic

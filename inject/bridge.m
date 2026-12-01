@@ -2431,6 +2431,30 @@ static NSData *oauthTokenJSON(BOOL access) {
     return [NSJSONSerialization dataWithJSONObject:j options:0 error:NULL];
 }
 
+// verify_credentials. -[PTHTweetbotAccount verifyAccess:] asks it whether the account's tokens
+// still work (every ~20 s here: requests that go out without OAuth values wait on it), and any
+// failure, a 5xx included, runs the "Unable to Access Account … sign in again" alert. The tokens
+// are the bridge's own and signing in again can't fix anything upstream (the bridge re-logs in to
+// atproto by itself), so this never fails: an AppView 502 or being offline answers with the last
+// profile seen. Tweetbot only checks for an error, so the profile is fetched at most every 5 min.
+static NSDictionary *verifyCredentialsUser(void) {
+    static NSObject *lock; static NSDictionary *last; static NSDate *tried;
+    static dispatch_once_t once; dispatch_once(&once, ^{ lock = [NSObject new]; });
+    @synchronized (lock) {
+        if (!last || -tried.timeIntervalSinceNow > 300) {
+            tried = [NSDate date];
+            NSString *err = nil;
+            id me = gDID ? atpView(@"app.bsky.actor.getProfile", @{ @"actor": gDID }, &err) : nil;
+            if ([me isKindOfClass:NSDictionary.class] && me[@"did"]) last = me;
+            else tblog(@"[bridge] verify_credentials: %@, answering from %@", err ?: @"no session",
+                       last ? @"the last profile" : @"the session");
+        }
+        if (last) return userFromProfile(last);
+        NSString *handle = gSessionHandle ?: gHandle ?: @"";
+        return @{ @"id_str": selfUserId(), @"id": numId(selfUserId()), @"screen_name": handle, @"name": handle };
+    }
+}
+
 #pragma mark - Router
 
 typedef struct { int status; NSString *contentType; NSData *body; } BridgeResp;
@@ -2760,7 +2784,8 @@ static BridgeResp routeRequest(NSString *method, NSString *path, NSDictionary *q
     if (![path containsString:@"/oauth/"]) atpEnsureSession(NULL);
 
     // ---- account ----
-    if ([path containsString:@"/account/verify_credentials"] || [path containsString:@"/account/update_profile"]) {
+    if ([path containsString:@"/account/verify_credentials"]) return jsonResp(verifyCredentialsUser());
+    if ([path containsString:@"/account/update_profile"]) {
         NSString *err = nil; id me = atpView(@"app.bsky.actor.getProfile", @{ @"actor": gDID ?: @"" }, &err);
         if (!me) return errResp(err);
         return jsonResp(userFromProfile(me));

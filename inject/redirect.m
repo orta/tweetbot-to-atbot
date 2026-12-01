@@ -124,7 +124,19 @@ static BOOL my_openURL(id self, SEL _cmd, NSURL *url) {
             NSURL *cbURL = [NSURL URLWithString:cb];
             tblog(@"authorize intercepted -> delivering callback in-app: %@", cb);
             // atbot:// is handled by this app, so this routes the GetURL event back to us.
-            return ((BOOL(*)(id, SEL, NSURL *))orig_openURL)(self, _cmd, cbURL);
+            // Name this copy of the app (not whichever one owns the scheme) and don't bring it
+            // forward: a silent re-authorization (installSilentReauth) can run in the background.
+            NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+            cfg.activates = NO;
+            [(NSWorkspace *)self openURLs:@[cbURL] withApplicationAtURL:NSBundle.mainBundle.bundleURL configuration:cfg
+                        completionHandler:^(__unused NSRunningApplication *app, NSError *error) {
+                if (!error) return;
+                tblog(@"callback delivery failed (%@), retrying with openURL:", error.localizedDescription);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    ((BOOL(*)(id, SEL, NSURL *))orig_openURL)(self, _cmd, cbURL);
+                });
+            }];
+            return YES;
         }
         tblog(@"authorize seen but no pending uuid; falling back to browser");
     }
@@ -215,6 +227,59 @@ static void swizzleFirstImplementor(SEL sel, IMP repl, IMP *outOrig, const char 
 static void installOAuthProbe(void) {
     swizzleFirstImplementor(@selector(handleOAuthURL:), (IMP)my_handleOAuthURL, &orig_handleOAuthURL, "handleOAuthURL");
     swizzleFirstImplementor(@selector(handleURLEvent:withReplyEvent:), (IMP)my_handleURLEvent, &orig_handleURLEvent, "handleURLEvent");
+}
+
+// ---- "Unable to Access Account" -> re-authorize without asking ------------------------
+// -[PTHTweetbotAccount verifyAccess:] (Model) calls verify_credentials after 5 requests in a row
+// came back 400/401/403, after Twitter error 215, and before requests that go out without OAuth
+// values. Any error there runs the block the app delegate gave +[PTHTweetbotAccount
+// setAuthHandler:]: an alert from +[PTHTweetbotError authenticationErrorForAccountName:] whose
+// OK block ("Sign in with Twitter") is [mainWindowController authenticateAccount:completion:].
+// In atbot that OAuth round trip is local and can't fail for an upstream reason (bridge.m), so
+// the alert only ever costs a click. Tag that error, and run its OK block instead of showing
+// it. Tweetbot's handler still allows one at a time and waits 30 s after a failed attempt.
+// The sign-in's completion block (main binary, after [PTHOAuthHandler authenticate:completion:])
+// starts with [NSApp activateIgnoringOtherApps:YES], to come back from the browser. Swallow that
+// one activation so a re-authorization nobody asked for doesn't pull atbot to the front.
+static const void *kAtbotAuthErrorKey = &kAtbotAuthErrorKey;
+static CFAbsoluteTime gQuietReauthUntil; // main thread
+static void (*orig_activate)(id, SEL, BOOL);
+static void my_activate(id self, SEL _cmd, BOOL flag) {
+    if (CFAbsoluteTimeGetCurrent() < gQuietReauthUntil) {
+        gQuietReauthUntil = 0;
+        tblog(@"silent re-auth: stayed in the background");
+        return;
+    }
+    orig_activate(self, _cmd, flag);
+}
+static id (*orig_authenticationError)(id, SEL, id);
+static id my_authenticationError(id self, SEL _cmd, id accountName) {
+    id error = orig_authenticationError(self, _cmd, accountName);
+    if (error) objc_setAssociatedObject(error, kAtbotAuthErrorKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return error;
+}
+static void (*orig_showError)(id, SEL, id, id, id);
+static void my_showError(id self, SEL _cmd, id error, id viewController, id completion) {
+    void (^signIn)(void) = objc_getAssociatedObject(error, kAtbotAuthErrorKey) ? msg0(error, "okBlock") : nil;
+    if (!signIn) { orig_showError(self, _cmd, error, viewController, completion); return; }
+    // The auth handler passes no completion, so there's nothing else to call.
+    tblog(@"auth alert suppressed -> re-authorizing silently");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gQuietReauthUntil = CFAbsoluteTimeGetCurrent() + 15; // the round trip is local: ~1 s
+        signIn();
+    });
+}
+
+static void installSilentReauth(void) {
+    Class err = objc_getClass("PTHTweetbotError"), ctl = objc_getClass("PTHTweetbotErrorController");
+    Method make = err ? class_getClassMethod(err, sel_registerName("authenticationErrorForAccountName:")) : NULL;
+    Method show = ctl ? class_getClassMethod(ctl, sel_registerName("showError:forViewController:completion:")) : NULL;
+    if (!make || !show) { tblog(@"silent re-auth: methods not found (the alert stays)"); return; }
+    orig_authenticationError = (id (*)(id, SEL, id))method_setImplementation(make, (IMP)my_authenticationError);
+    orig_showError = (void (*)(id, SEL, id, id, id))method_setImplementation(show, (IMP)my_showError);
+    Method activate = class_getInstanceMethod(NSApplication.class, @selector(activateIgnoringOtherApps:));
+    if (activate) orig_activate = (void (*)(id, SEL, BOOL))method_setImplementation(activate, (IMP)my_activate);
+    tblog(@"silent re-auth installed (activate hook %d)", orig_activate != NULL);
 }
 
 // ---- CloudKit neutralization -------------------------------------------------
@@ -977,6 +1042,7 @@ static void tweetbot_atproto_init(void) {
         hookInstance(ws, @selector(openURL:), (IMP)my_openURL, &orig_openURL);
 
         installOAuthProbe();
+        installSilentReauth();
         neutralizeCloudKit();
         installWebURLHooks();
         installLinkCardHooks();

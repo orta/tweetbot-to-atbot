@@ -61,6 +61,8 @@ let pendingCallback = null; // oauth_callback captured from request_token
 // the app with that SAME uuid in the callback URL, or handleOAuthURL can't find
 // the in-flight request and its completion block hits a nil key (crash).
 let lastOAuthUuid = null;
+// verify_credentials' last good profile (see its route).
+const verifyCache = { profile: null, tried: 0 };
 
 const routes = [
   // --- debug: current OAuth callback URL (for manual delivery when the browser
@@ -155,9 +157,23 @@ const routes = [
   }],
 
   // --- account identity ---
+  // -[PTHTweetbotAccount verifyAccess:] asks verify_credentials whether the account's tokens
+  // still work (every ~20 s), and any failure runs the "Unable to Access Account … sign in
+  // again" alert. Signing in again can't fix an upstream blip (the tokens are ours), so this
+  // never fails: an AppView 502 answers with the last profile seen. Tweetbot only checks for
+  // an error, so the profile is fetched at most every 5 minutes.
   ["GET", /\/1\.1\/account\/verify_credentials\.json/, async () => {
-    const me = await atp.view("app.bsky.actor.getProfile", { params: { actor: atp.session.did } });
-    return userFromProfile(me);
+    if (!verifyCache.profile || Date.now() - verifyCache.tried > 300_000) {
+      verifyCache.tried = Date.now();
+      try {
+        verifyCache.profile = await atp.view("app.bsky.actor.getProfile", { params: { actor: atp.session.did } });
+      } catch (e) {
+        console.warn(`[bridge] verify_credentials: ${e.message}, answering from ${verifyCache.profile ? "the last profile" : "the session"}`);
+      }
+    }
+    if (verifyCache.profile) return userFromProfile(verifyCache.profile);
+    const handle = atp.session?.handle || process.env.BRIDGE_HANDLE || "";
+    return { id_str: selfUserId(), id: numId(selfUserId()), screen_name: handle, name: handle };
   }],
   ["POST", /\/1\.1\/account\/update_profile\.json/, async () => {
     const me = await atp.view("app.bsky.actor.getProfile", { params: { actor: atp.session.did } });
