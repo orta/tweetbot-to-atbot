@@ -145,17 +145,36 @@ function registerReplyParent(reply) {
   });
 }
 
-// Build atproto richtext facets (links + @mentions) from plain compose text, with
-// UTF-8 byte offsets, so posted links/mentions are tappable. `resolveHandle` maps a
+// #tags, as the Bluesky app finds them (@atproto/api RichText's TAG_REGEX): a # or ＃ at the
+// start or after whitespace, then non-space characters, at least one of them not a digit or
+// punctuation. Trailing punctuation isn't part of the tag, and tags over 64 are dropped.
+const TAG_REGEX =
+  // eslint-disable-next-line no-misleading-character-class
+  /(^|\s)[#＃]((?!\uFE0F)[^\s\u00AD\u2060\u200A\u200B\u200C\u200D\u20E2]*[^\d\s\p{P}\u00AD\u2060\u200A\u200B\u200C\u200D\u20E2]+[^\s\u00AD\u2060\u200A\u200B\u200C\u200D\u20E2]*)?/gu;
+
+// Build atproto richtext facets (#tags, links, @mentions) from plain compose text, with
+// UTF-8 byte offsets, so posted tags/links/mentions are tappable. `resolveHandle` maps a
 // handle -> DID (async); mentions it can't resolve are skipped.
 export async function buildFacets(text, resolveHandle) {
   const facets = [];
   const byteAt = (charIdx) => Buffer.byteLength(text.slice(0, charIdx), "utf8");
+  const tagRanges = [];
+  for (const m of text.matchAll(TAG_REGEX)) {
+    const tag = (m[2] || "").trim().replace(/\p{P}+$/u, "");
+    if (!tag || tag.length > 64) continue;
+    const start = m.index + m[1].length, end = start + 1 + tag.length;
+    tagRanges.push([start, end]);
+    facets.push({ index: { byteStart: byteAt(start), byteEnd: byteAt(end) }, features: [{ $type: "app.bsky.richtext.facet#tag", tag }] });
+  }
+  // a link or mention inside a tag (#todos.at) belongs to the tag, as in the Bluesky app
+  const inTag = (start, end) => tagRanges.some(([s, e]) => start < e && end > s);
   for (const m of text.matchAll(/https?:\/\/[^\s]+/g)) {
     const start = m.index, end = start + m[0].length;
+    if (inTag(start, end)) continue;
     facets.push({ index: { byteStart: byteAt(start), byteEnd: byteAt(end) }, features: [{ $type: "app.bsky.richtext.facet#link", uri: m[0] }] });
   }
   for (const m of text.matchAll(/@([a-zA-Z0-9][a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})/g)) {
+    if (inTag(m.index, m.index + m[0].length)) continue;
     const did = await resolveHandle?.(m[1]);
     if (!did) continue;
     const start = m.index, end = start + m[0].length;

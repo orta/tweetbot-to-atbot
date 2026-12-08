@@ -63,7 +63,7 @@ Working today (verified end-to-end against a real account on a custom PDS):
   cleaned `display_url`s, `@mentions`, hashtags, and photos
 - ✅ **Bluesky feeds + lists in the timeline dropdown** — your saved/pinned feeds (Discover,
   Mutuals, …) and lists appear as Tweetbot "lists"; click the **Timeline** title to switch
-- ✅ **Writes** — post (with link/mention facets), like, repost, follow, delete, all creating
+- ✅ **Writes** — post (with link/mention/#hashtag facets), like, repost, follow, delete, all creating
   real atproto records; replies thread correctly
 - ✅ **People** — your Likes tab, Followers / Following lists, "Follows you" on profiles, and
   who reposted a post

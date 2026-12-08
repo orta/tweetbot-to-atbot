@@ -502,7 +502,8 @@ real click.
   **in-process bridge** (no Node in the shipping app). No "Unable to Access Account" alerts:
   an upstream blip no longer fails `verify_credentials`, and if the alert fires anyway the app
   signs in again by itself, in the background.
-- **Write actions**: post (with link/mention facets)/like/repost/follow/delete via
+- **Write actions**: post (with link/mention/#tag facets: tags found as the Bluesky app does,
+  a link inside `#todos.at` left to the tag)/like/repost/follow/delete via
   `com.atproto.repo.*` + `app.bsky.*` (shapes stash `_atproto_uri`/`_cid`/`_did`/`_handle`
   for write-backs; registries `resolvePostRef`/`resolveActor` map numeric ids back). Optimistic
   like/repost echoes; a just-posted skeet is synthesized locally (AppView indexing lags a

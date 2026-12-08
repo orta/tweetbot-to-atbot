@@ -316,8 +316,9 @@ static NSString *resolveHandleToDid(NSString *handle) {
     return did.length ? did : nil;
 }
 
-// Build atproto richtext facets (links + @mentions) from plain compose text, with
-// UTF-8 byte offsets, so posted links/mentions are tappable on Bluesky.
+// Build atproto richtext facets (#tags, links, @mentions) from plain compose text, with
+// UTF-8 byte offsets, so posted tags/links/mentions are tappable on Bluesky (and come back
+// to Tweetbot as hashtags / urls / user_mentions entities).
 static NSArray *buildFacets(NSString *text) {
     NSMutableArray *facets = [NSMutableArray array];
     NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
@@ -325,17 +326,44 @@ static NSArray *buildFacets(NSString *text) {
     NSUInteger (^byteAt)(NSUInteger) = ^NSUInteger(NSUInteger charIdx) {
         return [[text substringToIndex:MIN(charIdx, text.length)] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
     };
+    // #tags, as the Bluesky app finds them (@atproto/api RichText's TAG_REGEX): a # or ＃ at
+    // the start or after whitespace, then non-space characters, at least one of them not a
+    // digit or punctuation. Trailing punctuation isn't part of the tag ("#atproto," ->
+    // "atproto"), and tags over 64 characters are dropped. Zero-width characters end a tag.
+    // A # inside a word (a URL's #fragment) isn't one.
+    NSMutableArray<NSValue *> *tagRanges = [NSMutableArray array];
+    NSRegularExpression *tagRe = [NSRegularExpression regularExpressionWithPattern:
+        @"(^|\\s)[#\\x{FF03}]((?!\\x{FE0F})[^\\s\\x{AD}\\x{2060}\\x{200A}-\\x{200D}\\x{20E2}]*"
+        @"[^0-9\\s\\p{P}\\x{AD}\\x{2060}\\x{200A}-\\x{200D}\\x{20E2}]+[^\\s\\x{AD}\\x{2060}\\x{200A}-\\x{200D}\\x{20E2}]*)"
+        options:0 error:NULL];
+    for (NSTextCheckingResult *m in [tagRe matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
+        NSRange r = [m rangeAtIndex:2];
+        NSString *tag = [[text substringWithRange:r] stringByReplacingOccurrencesOfString:@"\\p{P}+$" withString:@""
+                                                                                 options:NSRegularExpressionSearch range:NSMakeRange(0, r.length)];
+        if (!tag.length || tag.length > 64) continue;
+        NSRange tr = NSMakeRange(r.location - 1, 1 + tag.length); // from the # (one UTF-16 unit, ＃ too)
+        [tagRanges addObject:[NSValue valueWithRange:tr]];
+        [facets addObject:@{ @"index": @{ @"byteStart": @(byteAt(tr.location)), @"byteEnd": @(byteAt(NSMaxRange(tr))) },
+                             @"features": @[@{ @"$type": @"app.bsky.richtext.facet#tag", @"tag": tag }] }];
+    }
+    // NSDataDetector finds "todos.at" inside "#todos.at", which the Bluesky app calls a tag:
+    // a link or mention that overlaps a tag is skipped.
+    BOOL (^inTag)(NSRange) = ^BOOL(NSRange range) {
+        for (NSValue *v in tagRanges) if (NSIntersectionRange(v.rangeValue, range).length) return YES;
+        return NO;
+    };
     // links
     NSDataDetector *det = [NSDataDetector dataDetectorWithTypes:NSTextCheckingTypeLink error:NULL];
     for (NSTextCheckingResult *m in [det matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
         NSString *uri = m.URL.absoluteString;
-        if (!uri) continue;
+        if (!uri || inTag(m.range)) continue;
         [facets addObject:@{ @"index": @{ @"byteStart": @(byteAt(m.range.location)), @"byteEnd": @(byteAt(NSMaxRange(m.range))) },
                              @"features": @[@{ @"$type": @"app.bsky.richtext.facet#link", @"uri": uri }] }];
     }
     // @mentions -> resolve handle to DID
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"@([a-zA-Z0-9][a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,})" options:0 error:NULL];
     for (NSTextCheckingResult *m in [re matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
+        if (inTag(m.range)) continue;
         NSString *did = resolveHandleToDid([text substringWithRange:[m rangeAtIndex:1]]);
         if (!did.length) continue;
         [facets addObject:@{ @"index": @{ @"byteStart": @(byteAt(m.range.location)), @"byteEnd": @(byteAt(NSMaxRange(m.range))) },
